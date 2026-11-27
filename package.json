@@ -283,6 +283,11 @@
         "icon": "$(globe)"
       },
       {
+        "command": "dshPanel.copyLink",
+        "title": "%cmd.dshPanel.copyLink.title%",
+        "icon": "$(copy)"
+      },
+      {
         "command": "dshPanel.refresh",
         "title": "%cmd.dshPanel.refresh.title%",
         "icon": "$(refresh)"
@@ -347,24 +352,29 @@
       ],
       "view/title": [
         {
-          "command": "dshPanel.refresh",
+          "command": "dshPanel.openInBrowser",
           "when": "view == dsh.webview",
-          "group": "navigation"
+          "group": "navigation@1"
         },
         {
-          "command": "dshPanel.restart",
+          "command": "dshPanel.copyLink",
           "when": "view == dsh.webview",
-          "group": "navigation"
+          "group": "navigation@2"
         },
         {
           "command": "dshPanel.openInTab",
           "when": "view == dsh.webview",
-          "group": "navigation"
+          "group": "navigation@3"
         },
         {
-          "command": "dshPanel.openInBrowser",
+          "command": "dshPanel.refresh",
           "when": "view == dsh.webview",
-          "group": "navigation"
+          "group": "navigation@4"
+        },
+        {
+          "command": "dshPanel.restart",
+          "when": "view == dsh.webview",
+          "group": "navigation@5"
         }
       ]
     }

@@ -2,6 +2,7 @@
   "ext.description": "DeepSeek Harness (DSH) for VS Code: renders the DSH Web GUI faithfully in a sidebar or editor tab with auto-detection and auto-start, without touching how you reorganize DSH itself or assemble third-party plugins; since v0.7.13 it also registers DSH as a Copilot chat model — a DeepSeek Harness entry appears in the model picker, takes the conversations Copilot has prepared, strips prompts unrelated to the chat content, hands them to DSH for re-organization and streams the answer back, putting DSH's task orchestration and tool-calling to full use; it detects the official Windows desktop build and starts it with its built-in dsh CLI (no npm/Node needed), custom install directories (like E:\\DSH) included; in Remote-WSL / Remote-SSH panels you can sign in to your DeepSeek account using the local browser; the in-panel copy button works through the host clipboard relay; companion plugins are written to two locations so pnpm cannot silently clean them, and file links also take over local <a href> paths",
   "cmd.dshPanel.openInTab.title": "DeepSeek Harness: Open in Tab",
   "cmd.dshPanel.openInBrowser.title": "DeepSeek Harness: Open in Browser",
+  "cmd.dshPanel.copyLink.title": "DeepSeek Harness: Copy DSH Link",
   "cmd.dshPanel.refresh.title": "DeepSeek Harness: Refresh",
   "cmd.dshPanel.restart.title": "DeepSeek Harness: Restart dsh web",
   "cmd.dsh.sendSelection.title": "DeepSeek Harness: Send Selection to Chat",

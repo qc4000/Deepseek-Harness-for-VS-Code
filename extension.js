@@ -5169,6 +5169,62 @@ function notifyClipboardFailure(reason) {
 }
 
 // =====================================================================
+// 复制 DSH 链接（spec 024）：命令 dshPanel.copyLink 的唯一实现（标题栏图标与
+// 命令面板共用）。地址与「在浏览器中打开」同源（resolveBrowserUrl：认证代理地址 /
+// 启动令牌 / 客户端转发），只经 vscode.env.clipboard 写系统剪贴板——
+// 不进 spawn、不进 HTML 插值、不经过 webview。
+// =====================================================================
+/** 测试注入点（同 setDiffDeps 模式）：默认走真实 resolveBrowserUrl + 宿主剪贴板。 */
+let copyDepsOverride = null;
+function setCopyDeps(deps) { copyDepsOverride = deps || null; }
+function copyDeps() { return copyDepsOverride || {}; }
+
+/**
+ * 把当前 DSH 链接复制到系统剪贴板（按钮与命令共用）。
+ * @param {{resolveUrl?: () => Promise<string>, writeText?: (t: string) => Promise<void>}} [deps] 测试注入
+ * @returns {Promise<{ok: true} | {ok: false, reason: string}>} reason 已脱敏（token=***）
+ */
+async function copyDshLinkToClipboard(deps) {
+  const d = deps || copyDeps();
+  const resolveUrl = typeof d.resolveUrl === 'function' ? d.resolveUrl : resolveBrowserUrl;
+  const writeText = typeof d.writeText === 'function' ? d.writeText : null;
+  try {
+    const url = await resolveUrl();
+    if (typeof url !== 'string' || url === '') {
+      return { ok: false, reason: tr('未能解析 DSH 地址', 'Could not resolve the DSH address') };
+    }
+    if (writeText) {
+      await writeText(url);
+    } else if (!vscode.env || !vscode.env.clipboard || typeof vscode.env.clipboard.writeText !== 'function') {
+      return { ok: false, reason: tr('当前 VS Code 不支持剪贴板 API', 'This VS Code instance does not support the clipboard API') };
+    } else {
+      await vscode.env.clipboard.writeText(url);
+    }
+    return { ok: true };
+  } catch (e) {
+    // reason 里可能带 ?token=：复用日志脱敏规则，绝不把令牌透给用户可见提示。
+    return { ok: false, reason: scrubDebugText(e && e.message ? e.message : tr('未知错误', 'unknown error')) };
+  }
+}
+
+/**
+ * 命令 `dshPanel.copyLink`：复制成功/失败都必须用户可见（红线三）。
+ * @param {Parameters<typeof copyDshLinkToClipboard>[0]} [deps] 测试注入
+ * @returns {Promise<{ok: boolean, reason?: string}>}
+ */
+async function copyDshLinkCmd(deps) {
+  const r = await copyDshLinkToClipboard(deps);
+  if (r.ok) {
+    vscode.window.showInformationMessage(tr('已复制 DSH 链接到剪贴板', 'The DSH link has been copied to the clipboard'));
+  } else {
+    vscode.window.showErrorMessage(tr('复制 DSH 链接失败（{reason}）。可改用命令「在浏览器中打开」后从地址栏复制',
+      'Failed to copy the DSH link ({reason}). Run the Open in Browser command and copy from the address bar instead',
+      { reason: r.reason || tr('未知错误', 'unknown error') }));
+  }
+  return r;
+}
+
+// =====================================================================
 // 调试日志落盘（spec 018）：默认关闭（`dshPanel.debugLogToFile`）。开启后把
 // 侧栏诊断包与关键事件追加到 <用户主目录>/.dsh-debug/dsh-vscode-debug.log，
 // 超过 2MB 轮转为 .log.1（只留一份备份）。为什么落盘：输出面板/控制台在用户
@@ -7764,6 +7820,10 @@ function activate(context) {
     vscode.env.openExternal(vscode.Uri.parse(await resolveBrowserUrl()));
   });
 
+  // 复制 DSH 链接（spec 024）：标题栏图标（view/title，紧跟「在浏览器中打开」）与
+  // 命令面板共用 copyDshLinkCmd；不依赖面板是否打开（地址解析全在宿主侧）。
+  const copyLinkCmd = vscode.commands.registerCommand('dshPanel.copyLink', () => copyDshLinkCmd());
+
   const restartCmd = vscode.commands.registerCommand('dshPanel.restart', async () => {
     if (!activeView) {
       vscode.window.showInformationMessage(tr('DeepSeek Harness 面板尚未打开，请先点击侧边栏图标。', 'The DeepSeek Harness panel is not open yet. Click the sidebar icon first.'));
@@ -7915,7 +7975,7 @@ function activate(context) {
   // 打开调试日志文件（spec 018）：未开启/未生成时给开启指引，不静默。
   const openDebugLogCmd = vscode.commands.registerCommand('dshPanel.openDebugLog', () => openDebugLog());
 
-  context.subscriptions.push(viewSub, openInTabCmd, refreshCmd, openBrowserCmd, restartCmd, wsSub, sendSelectionCmd, chatStatusCmd, diagnoseModelsCmd, resetChatCmd, toggleDshSidebarCmd, diagnoseSidebarCmdReg, openDebugLogCmd);
+  context.subscriptions.push(viewSub, openInTabCmd, refreshCmd, openBrowserCmd, copyLinkCmd, restartCmd, wsSub, sendSelectionCmd, chatStatusCmd, diagnoseModelsCmd, resetChatCmd, toggleDshSidebarCmd, diagnoseSidebarCmdReg, openDebugLogCmd);
 }
 
 function deactivate() {
@@ -8051,6 +8111,9 @@ module.exports.__internals = {
   openInVSCodeBrowser,
   buildIframeHtml,
   handleWebviewMessage,
+  copyDshLinkToClipboard,
+  copyDshLinkCmd,
+  setCopyDeps,
   normalizeSidebarDiag,
   normalizeDiagEntries,
   diagnoseSidebarCmd,

@@ -265,12 +265,14 @@ const I = require(path.join(ROOT, 'extension.js')).__internals;
   const zh = build();
   ok(zh.includes('aria-label="隐藏 DSH 侧栏"'), 'zh：工具条按钮 aria-label 中文');
   ok(zh.includes('>隐藏侧栏<'), 'zh：工具条按钮文字中文');
+  ok(!/id="dsh-copy-link"/.test(zh), 'zh：复制按钮不在面板 HTML（spec 024 移至标题栏菜单）');
   ok(zh.includes('<html lang="zh-CN">'), 'zh：html lang=zh-CN');
 
   i18n.setLocale('en');
   const en = build();
   ok(en.includes('aria-label="Hide DSH sidebar"'), 'en：工具条按钮 aria-label 英文');
   ok(en.includes('>Hide sidebar<'), 'en：工具条按钮文字英文');
+  ok(!/id="dsh-copy-link"/.test(en), 'en：复制按钮不在面板 HTML（spec 024 移至标题栏菜单）');
   ok(en.includes('<html lang="en">'), 'en：html lang=en');
   // 只判「用户看得见的文本」：生成的中继脚本与 CSS 允许保留中文注释（不是界面文案），
   // 所以先剥掉 <script> / <style> 与 HTML 注释再扫中文。
