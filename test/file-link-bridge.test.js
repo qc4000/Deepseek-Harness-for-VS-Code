@@ -249,6 +249,44 @@ function makeWebviewRealm(mode) {
     ok(plain.toHost[0].change === undefined, '非 diff 模式下即使插件带坐标也不透传');
   }
 
+  console.log('[8] 行号字段中继（spec 025 AC-5）');
+  {
+    const wv = makeWebviewRealm('revealAndOpen');
+    // 合法行号：原样透传
+    wv.fromPlugin({ source: 'dsh-vscode-file-links', type: 'reveal', token: 'tk-l1', path: 'package.json', line: 348 });
+    ok(wv.toHost.length === 1 && wv.toHost[0].line === 348, '合法 line（正整数）透传给宿主');
+    ok(wv.toHost[0].path === 'package.json' && wv.toHost[0].token === 'tk-l1', 'line 之外的字段不受影响');
+
+    // 非法行号：整字段丢弃（按无行号处理），消息本身仍转发
+    const bads = [
+      { v: 0, why: '0' },
+      { v: -3, why: '负数' },
+      { v: 1.5, why: '小数' },
+      { v: NaN, why: 'NaN' },
+      { v: Infinity, why: 'Infinity' },
+      { v: '7', why: '字符串' },
+      { v: 100000007, why: '超上限 1e8' },
+      { v: null, why: 'null' }
+    ];
+    for (const b of bads) {
+      const before = wv.toHost.length;
+      wv.fromPlugin({ source: 'dsh-vscode-file-links', type: 'reveal', token: 'tk-bad', path: 'package.json', line: b.v });
+      const last = wv.toHost[wv.toHost.length - 1];
+      ok(wv.toHost.length === before + 1 && last.line === undefined, '非法 line 丢弃（' + b.why + '）：消息仍转发但无 line');
+    }
+
+    // 缺省 line：不产生字段（老插件兼容）
+    const before2 = wv.toHost.length;
+    wv.fromPlugin({ source: 'dsh-vscode-file-links', type: 'reveal', token: 'tk-none', path: 'a.ts' });
+    ok(wv.toHost.length === before2 + 1 && wv.toHost[wv.toHost.length - 1].line === undefined, '不带 line 时不产生该字段（老插件语义）');
+
+    // 上限边界：1e8 合法、1e8+1 非法
+    wv.fromPlugin({ source: 'dsh-vscode-file-links', type: 'reveal', token: 'tk-max', path: 'a.ts', line: 100000000 });
+    ok(wv.toHost[wv.toHost.length - 1].line === 100000000, 'line=1e8（上限）合法透传');
+    wv.fromPlugin({ source: 'dsh-vscode-file-links', type: 'reveal', token: 'tk-over', path: 'a.ts', line: 100000001 });
+    ok(wv.toHost[wv.toHost.length - 1].line === undefined, 'line=1e8+1 非法丢弃');
+  }
+
   console.log('\n全部通过：' + passed + ' 项断言 ✓');
   process.exit(0);
 })().catch((e) => {

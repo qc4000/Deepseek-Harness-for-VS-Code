@@ -67,6 +67,13 @@ const vscodeStub = {
     registerCommand: () => ({ dispose() {} }),
     executeCommand: async (...args) => { executed.push(args); }
   },
+  // 行号跳转（spec 025）：vscode.open 的 options.selection 需要 Range 实例。
+  Range: class Range {
+    constructor(sl, sc, el, ec) {
+      this.start = { line: sl, character: sc };
+      this.end = { line: el, character: ec };
+    }
+  },
   ViewColumn: { One: 1 }
 };
 
@@ -241,6 +248,96 @@ vscodeStub.workspace.workspaceFolders = [{ uri: fileUri(REPO) }];
   I.handleWebviewMessage({ type: 'dsh-reveal-path', token: 'tk5', path: 12345 }, webview);
   await new Promise((r) => setTimeout(r, 150));
   ok(received[received.length - 1].ok === false, '非字符串路径（异常消息）安全拒绝');
+
+  // ── [5b] 行号链接：打开跳行、不开 diff、净化与失败（spec 025）──
+  console.log('[5b] 行号链接（spec 025）');
+  // AC-5 纯函数：净化边界
+  ok(I.sanitizeLinkLine(12) === 12, '合法行号原样返回');
+  ok(I.sanitizeLinkLine(100000000) === 100000000, '上限 1e8 合法');
+  ok(I.sanitizeLinkLine(0) === null && I.sanitizeLinkLine(-3) === null, '0 / 负数 → null');
+  ok(I.sanitizeLinkLine(1.5) === null && I.sanitizeLinkLine(NaN) === null && I.sanitizeLinkLine(Infinity) === null,
+    '小数 / NaN / Infinity → null');
+  ok(I.sanitizeLinkLine('7') === null && I.sanitizeLinkLine(undefined) === null && I.sanitizeLinkLine(null) === null
+    && I.sanitizeLinkLine({}) === null, '字符串 / undefined / null / 对象 → null');
+  ok(I.sanitizeLinkLine(100000001) === null, '超过 1e8 → null');
+
+  // AC-1 宿主半边：带 line → 定位 + 打开并选中该行（0-based = line-1）
+  configValues[ACTION_KEY] = 'revealAndOpen';
+  executed.length = 0; received.length = 0;
+  I.handleWebviewMessage({ type: 'dsh-reveal-path', token: 'tkL1', path: 'extension.js', line: 120 }, webview);
+  await new Promise((r) => setTimeout(r, 150));
+  ok(executed.length === 2 && executed[0][0] === 'revealInExplorer' && executed[1][0] === 'vscode.open',
+    '带行号：仍先定位再打开（revealInExplorer + vscode.open）');
+  const sel = executed[1][2] && executed[1][2].selection;
+  ok(sel && sel.start && sel.start.line === 119, '打开时带 selection：第 120 行（0-based 119）');
+  ok(executed[1][2].preview === false && executed[1][2].preserveFocus === false, '非预览标签页且聚焦（与无行号一致）');
+  const resL1 = received.filter((m) => m.type === 'dsh-reveal-result');
+  ok(resL1.length === 1 && resL1[0].ok === true, '带行号回执 ok=true');
+
+  // AC-5 宿主半边：非法 line → 按无行号降级（不带 selection，不抛错）
+  executed.length = 0; received.length = 0;
+  I.handleWebviewMessage({ type: 'dsh-reveal-path', token: 'tkL2', path: 'extension.js', line: 1.5 }, webview);
+  await new Promise((r) => setTimeout(r, 150));
+  ok(executed.length === 2 && executed[1][2].selection === undefined, '非法 line（小数）按无行号处理（无 selection）');
+  ok(received.filter((m) => m.type === 'dsh-reveal-result')[0].ok === true, '非法 line 不影响打开结果');
+
+  // AC-3 宿主半边：diffAndOpen + 行号 → 不取轮级、不开 diff、改为打开跳行
+  configValues[ACTION_KEY] = 'diffAndOpen';
+  let lineQueried = false;
+  I.setDiffDeps({
+    fetchTurnChange: async () => { lineQueried = true; return { ok: false, reason: 'no-change' }; },
+    readGitHeadBaseline: async () => null
+  });
+  executed.length = 0; received.length = 0;
+  I.handleWebviewMessage({
+    type: 'dsh-reveal-path', token: 'tkL3', path: 'extension.js', line: 50,
+    change: { sessionId: 's1', turn: 3 }
+  }, webview);
+  await new Promise((r) => setTimeout(r, 200));
+  ok(lineQueried === false, '带行号不请求轮级数据（不开 diff 的前提）');
+  ok(!executed.some((c) => c[0] === 'vscode.diff'), '带行号不执行 vscode.diff（AC-3）');
+  const lineOpen = executed.find((c) => c[0] === 'vscode.open');
+  ok(lineOpen && lineOpen[2] && lineOpen[2].selection && lineOpen[2].selection.start.line === 49,
+    'diff 模式带行号改为打开并选中第 50 行');
+  const resL3 = received.filter((m) => m.type === 'dsh-reveal-result');
+  ok(resL3.length === 1 && resL3[0].ok === true, 'diff 模式带行号同样只回执一次 ok=true');
+  I.setDiffDeps(null);
+
+  // AC-7：带行号但文件不在工作区 → ok=false + 状态栏出路提示（触发插件回放）
+  configValues[ACTION_KEY] = 'revealAndOpen';
+  executed.length = 0; received.length = 0; statusMessages.length = 0;
+  I.handleWebviewMessage({ type: 'dsh-reveal-path', token: 'tkL4', path: 'no/such/file.xyz', line: 9 }, webview);
+  await new Promise((r) => setTimeout(r, 150));
+  const resL4 = received.filter((m) => m.type === 'dsh-reveal-result');
+  ok(resL4.length === 1 && resL4[0].ok === false, '带行号但文件不存在 → ok=false（插件回放原始点击）');
+  ok(statusMessages.length === 1 && statusMessages[0].indexOf('行') >= 0 && statusMessages[0].indexOf('工作区') >= 0,
+    '状态栏提示含跳行失败与出路（工作区 / 配置提示）');
+  ok(executed.filter((c) => c[0] === 'vscode.open').length === 0, '未命中时不打开编辑器');
+
+  // AC-7 补（spec 025）：工作区外**真实存在**的文件 + 行号 + outOfWorkspaceFileAccess 开启
+  // → 打开并跳到该行（不走 diff）；开关关闭（默认）→ 仍回执失败 + 走出路提示。
+  const ACCESS_KEY = 'dshPanel.outOfWorkspaceFileAccess';
+  configValues[ACTION_KEY] = 'revealAndOpen';
+  configValues[ACCESS_KEY] = true;
+  executed.length = 0; received.length = 0; statusMessages.length = 0;
+  I.handleWebviewMessage({ type: 'dsh-reveal-path', token: 'tkL5', path: outsideProbe, line: 5 }, webview);
+  await new Promise((r) => setTimeout(r, 150));
+  const outOpen = executed.find((c) => c[0] === 'vscode.open');
+  ok(outOpen && outOpen[2] && outOpen[2].selection && outOpen[2].selection.start.line === 4,
+    '工作区外文件 + 行号 + 开关开启：打开并选中第 5 行（0-based 4）');
+  const resL5 = received.filter((m) => m.type === 'dsh-reveal-result');
+  ok(resL5.length === 1 && resL5[0].ok === true, '工作区外带行号回执 ok=true');
+  ok(!executed.some((c) => c[0] === 'vscode.diff'), '工作区外带行号同样不开 diff');
+
+  configValues[ACCESS_KEY] = false;
+  executed.length = 0; received.length = 0; statusMessages.length = 0;
+  I.handleWebviewMessage({ type: 'dsh-reveal-path', token: 'tkL6', path: outsideProbe, line: 5 }, webview);
+  await new Promise((r) => setTimeout(r, 150));
+  const resL6 = received.filter((m) => m.type === 'dsh-reveal-result');
+  ok(resL6.length === 1 && resL6[0].ok === false, '开关关闭（默认）：工作区外带行号回执 ok=false（插件回放）');
+  ok(executed.filter((c) => c[0] === 'vscode.open').length === 0, '开关关闭时不打开编辑器');
+  ok(statusMessages.some((t) => t.indexOf('outOfWorkspaceFileAccess') >= 0),
+    '失败提示给出开关出路（outOfWorkspaceFileAccess）');
 
   console.log('[6] 既有内置插件未被破坏');
   const clip = I.clipboardPluginFiles();

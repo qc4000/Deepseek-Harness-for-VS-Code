@@ -2584,6 +2584,13 @@ ${sidebarToolbarHtml}
         };
         // DSH 会话 cwd：相对链接的基准（规格 011）。只透传形状合法的值，宿主还会再校验。
         if (typeof data.cwd === 'string' && data.cwd.length > 0) reveal.cwd = data.cwd.slice(0, 4096);
+        // 链接行号（spec 025 AC-5）：正整数且 ≤1e8 才透传，其余（0/负/小数/NaN/
+        // 字符串/超上限）整字段丢弃——宿主按「无行号」降级，绝不把脏值放大到宿主。
+        // 用 isFinite + Math.floor 判整数，避免在模板字面量里写正则（反斜杠前车之鉴）。
+        if (typeof data.line === 'number' && isFinite(data.line)
+            && Math.floor(data.line) === data.line && data.line >= 1 && data.line <= 100000000) {
+          reveal.line = data.line;
+        }
         // 轮坐标只用于在 DSH 的「已记录清单」里查，不参与路径拼接；
         // 只有 diff 模式才送（其它模式宿主要么不认，要么不取），字段不合规就整条丢掉。
         var change = fileLinkMode === 'diffAndOpen' ? data.change : null;
@@ -2871,6 +2878,8 @@ const MAX_EXTERNAL_LINK_LENGTH = 8192;
 // 不接管（保持 DSH 行为）。
 const FILE_LINK_ACTION_KEY = 'dshPanel.workspaceFileLinkAction';
 const FILE_LINK_ACTIONS = ['revealAndOpen', 'diffAndOpen', 'revealOnly', 'off'];
+// 链接行号上限（spec 025）：中继与宿主共用同一把尺子，超出即按「无行号」丢弃。
+const LINK_LINE_MAX = 100000000;
 // 轮级变更数据的出口插件（源码在 dsh-plugins/，随扩展直接写入 DSH web profile）：
 // 在 DSH 进程内把「该轮开始/结束」的两侧全文取出来，供 VS Code 并排 diff。
 const CHANGES_PLUGIN_NAME = 'dsh-vscode-changes';
@@ -4426,6 +4435,19 @@ function stripLinkLineSuffix(p) {
   return String(p == null ? '' : p).replace(/[:#]L?\d+(?:-\d+)?$/i, '');
 }
 
+/**
+ * 净化链接行号（spec 025）：只接受 [1, LINK_LINE_MAX] 的整数，其余（0/负/小数/
+ * NaN/Infinity/字符串/超上限）一律返回 null——调用方按「无行号」降级，绝不抛错。
+ * 上限 1e8 远超真实文件行数，同时让中继与宿主两侧用同一把尺子（AC-5）。
+ * @param {unknown} raw
+ * @returns {number | null}
+ */
+function sanitizeLinkLine(raw) {
+  if (typeof raw !== 'number' || !Number.isInteger(raw)) return null;
+  if (raw < 1 || raw > LINK_LINE_MAX) return null;
+  return raw;
+}
+
 /** 路径比较用规范形式：统一分隔符、去尾斜杠，Windows/macOS 下大小写不敏感。 */
 function normalizePathForCompare(p) {
   let s = path.normalize(String(p)).replace(/\\/g, '/');
@@ -4532,6 +4554,22 @@ function replyRevealResult(webview, token, ok, reason) {
   } catch {
     // webview 已销毁：忽略
   }
+}
+
+/**
+ * 打开文件并把光标定位到指定行（spec 025，1-based 行号）。
+ * selection 用 0-based Range；行号越界时 VS Code 自行收敛（不抛错）。
+ * 打开失败向上抛，由 revealWorkspaceTarget 的调用点统一回执失败（插件回放）。
+ * @param {any} uri 目标文件 Uri
+ * @param {number} line 1-based 行号（调用方已过 sanitizeLinkLine）
+ * @returns {Promise<void>}
+ */
+async function openFileAtLine(uri, line) {
+  await vscode.commands.executeCommand('vscode.open', uri, {
+    preview: false,
+    preserveFocus: false,
+    selection: new vscode.Range(line - 1, 0, line - 1, 0)
+  });
 }
 
 // =====================================================================
@@ -4995,13 +5033,16 @@ async function openOutOfWorkspaceDiff(rawPath, changeRaw, dshCwd) {
  * 就拿不到，而工作区外文件本来就没有 P0/L0 兜底，于是只剩「退回 DSH 侧栏」一条路。
  * 开启后按与工作区内一致的顺序降级：git HEAD ↔ 当前内容 → 普通打开（`revealOnly` 只定位）。
  * 红线：仅在用户显式开启时执行，因为这是把模型给的路径交给编辑器/ git。
+ * 行号链接（spec 025，line 非 null）不看 diff：跳过 HEAD 对比，直接打开并跳到该行。
  * @param {unknown} rawPath 链接里的路径文本
  * @param {unknown} dshCwd DSH 会话 cwd（相对路径的基准）
  * @param {string} [action] 当前点击行为
+ * @param {number | null} [line] 1-based 行号（spec 025）；null/缺省 = 无行号
  * @returns {Promise<boolean>} 是否已在 VS Code 里处理
  */
-async function openOutOfWorkspaceFallback(rawPath, dshCwd, action) {
+async function openOutOfWorkspaceFallback(rawPath, dshCwd, action, line) {
   const mode = typeof action === 'string' && FILE_LINK_ACTIONS.includes(action) ? action : 'revealAndOpen';
+  const lineNo = sanitizeLinkLine(line);
   const cleaned = normalizeLinkPath(rawPath);
   if (cleaned === '' || cleaned.length > 4096 || /[\u0000-\u001f\u007f]/.test(cleaned)) return false;
   const abs = isAbsoluteLinkPath(cleaned) ? cleaned : absoluteFromCwd(cleaned, dshCwd);
@@ -5026,6 +5067,11 @@ async function openOutOfWorkspaceFallback(rawPath, dshCwd, action) {
   }
   if (isDir) {
     await vscode.commands.executeCommand('revealInExplorer', uri);
+    return true;
+  }
+  if (lineNo !== null) {
+    // 行号链接（spec 025 AC-3）：不开 HEAD diff，直接打开并跳到该行。
+    await openFileAtLine(uri, lineNo);
     return true;
   }
   if (isDiffMode(mode)) {
@@ -5056,6 +5102,17 @@ async function openOutOfWorkspaceFallback(rawPath, dshCwd, action) {
 function notifyOutOfWorkspaceLink(rawPath, reason) {
   const shown = typeof rawPath === 'string' ? rawPath : '';
   const short = shown.length > 60 ? shown.slice(0, 57) + '…' : shown;
+  if (reason === 'line-link') {
+    // 行号链接（spec 025 AC-7）：出路是 outOfWorkspaceFileAccess（行号链接不看 diff，
+    // 不能像 not-diff-mode 那样建议 diffAndOpen——那会把用户引到错误的开关上）。
+    vscode.window.setStatusBarMessage(
+      tr('链接不在当前 VS Code 工作区内（或文件不存在），无法跳转到该行：已在 DSH 侧栏打开', 'The link is not inside the current VS Code workspace (or the file does not exist), so it cannot jump to that line: it was opened in the DSH sidebar')
+      + tr('；把 dshPanel.outOfWorkspaceFileAccess 设为 true 可直接在 VS Code 打开该文件', '; set dshPanel.outOfWorkspaceFileAccess to true to open the file directly in VS Code')
+      + (short === '' ? '' : tr('：', ': ') + short),
+      8000
+    );
+    return;
+  }
   if (reason === 'not-diff-mode') {
     vscode.window.setStatusBarMessage(
       tr('链接不在当前 VS Code 工作区内（或文件不存在），无法在资源管理器中定位：已在 DSH 侧栏打开。', 'The link is not inside the current VS Code workspace (or the file does not exist), so it cannot be revealed in the explorer: it was opened in the DSH sidebar.')
@@ -5097,7 +5154,11 @@ function notifyOutOfWorkspaceLink(rawPath, reason) {
  * DSH 页面里的插件会回放原始点击，保持 DSH 自身行为（在 DSH 侧边栏打开）——不会出现点了没反应。
  * 唯一例外是 diff 模式且目标是工作区外/已删除文件：这时用 DSH 的轮级记录开 diff（spec 010），
  * 因为它不读盘、不定位，不扩大 001 的安全边界。
- * @param {{token?: unknown, path?: unknown, change?: unknown}} msg
+ *
+ * 行号链接（spec 025）：msg.line 合法时打开并选中该行，且**跳过一切 diff 分支**
+ * （即使 diffAndOpen、即使带 change 坐标）——「跳到那一行」与「看这轮变更」是两种意图，
+ * 行号链接只承诺前者。line 非法按无行号降级，行为与 025 前逐字节一致。
+ * @param {{token?: unknown, path?: unknown, change?: unknown, line?: unknown}} msg
  * @param {any} webview 发起请求的 webview（侧边栏视图或编辑器标签页）
  */
 async function revealWorkspaceTarget(msg, webview) {
@@ -5105,6 +5166,8 @@ async function revealWorkspaceTarget(msg, webview) {
   const action = fileLinkAction();
   // 客户端上报的 DSH 会话 cwd：相对链接的基准（规格 011）。缺了就退回旧的多根猜测。
   const dshCwd = typeof msg.cwd === 'string' ? msg.cwd : '';
+  // 行号（spec 025）：中继已净化过一次，这里再净化一次（双重防线）；null = 无行号。
+  const line = sanitizeLinkLine(msg.line);
   let target = null;
   if (action !== 'off') {
     target = await resolveWorkspaceTarget(msg.path, dshCwd);
@@ -5115,14 +5178,15 @@ async function revealWorkspaceTarget(msg, webview) {
       replyRevealResult(webview, token, false);
       return;
     }
-    if (isDiffMode(action)) {
+    // 行号链接（spec 025 AC-3）不开 diff：跳过轮级 diff 尝试，直接走普通打开兜底。
+    if (line === null && isDiffMode(action)) {
       const attempt = await openOutOfWorkspaceDiff(msg.path, msg.change, dshCwd);
       if (attempt.ok === true) {
         replyRevealResult(webview, token, true);
         return;
       }
       // 显式开启「工作区外文件也交给 VS Code」时，继续走 P0 → L0（轮级数据没了也能看）。
-      if (allowOutOfWorkspaceAccess() && (await openOutOfWorkspaceFallback(msg.path, dshCwd, action))) {
+      if (allowOutOfWorkspaceAccess() && (await openOutOfWorkspaceFallback(msg.path, dshCwd, action, line))) {
         replyRevealResult(webview, token, true);
         return;
       }
@@ -5130,17 +5194,22 @@ async function revealWorkspaceTarget(msg, webview) {
       notifyOutOfWorkspaceLink(msg.path, attempt.reason);
       return;
     }
-    if (allowOutOfWorkspaceAccess() && (await openOutOfWorkspaceFallback(msg.path, dshCwd, action))) {
+    if (allowOutOfWorkspaceAccess() && (await openOutOfWorkspaceFallback(msg.path, dshCwd, action, line))) {
       replyRevealResult(webview, token, true);
       return;
     }
     replyRevealResult(webview, token, false);
-    notifyOutOfWorkspaceLink(msg.path, 'not-diff-mode');
+    // 行号链接的失败提示走专用文案（spec 025 AC-7）：出路是 outOfWorkspaceFileAccess，
+    // 不是 diffAndOpen——行号链接本来就不看 diff。
+    notifyOutOfWorkspaceLink(msg.path, line !== null ? 'line-link' : 'not-diff-mode');
     return;
   }
   await vscode.commands.executeCommand('revealInExplorer', target.uri);
   if (target.kind === 'file') {
-    if (isDiffMode(fileLinkAction())) {
+    if (line !== null && fileLinkAction() !== 'revealOnly') {
+      // 行号链接（spec 025 AC-1/AC-3）：定位 + 打开跳行，不进 diff 分支。
+      await openFileAtLine(target.uri, line);
+    } else if (isDiffMode(fileLinkAction())) {
       // 定位 + 变更视图：拿不到 diff 才退回原文件（三级降级的最末一级）。
       const opened = await openDiffFor(target.uri, msg.change);
       if (!opened) {
@@ -8066,6 +8135,8 @@ module.exports.__internals = {
   absoluteFromCwd,
   candidateLinkUris,
   stripLinkLineSuffix,
+  sanitizeLinkLine,
+  LINK_LINE_MAX,
   readGitHeadBaseline,
   fetchTurnChange,
   httpGetJson,

@@ -10,6 +10,12 @@
 // 分支会把本地路径渲染成 <a> 而不是 button.fileLink；对「本地路径形状」的 href
 // 同样先交给宿主解析，宿主拒绝时回放原始点击，保持 DSH/浏览器默认行为。
 //
+// v0.3.0 起支持「文件名:行号」链接（spec 025）：button 形态的行号在按钮文字里
+// （title 只放纯路径）、裸 <a href="pkg.json:348"> 形态的行号在 href 上——后者
+// 会被 DSH 的 Fp() 当成「合法 scheme URL」而渲染成无 onClick 的普通锚点（旧代码
+// 的 scheme 检查同样误拒 → 放任浏览器默认导航 → 面板白屏）。两条形态统一剥出
+// {path, line} 后带 line 上报；带行号的链接一律不开 diff（不取轮坐标）。
+//
 // 链路：本插件捕获点击 → window.parent.postMessage → webview 中继 → 扩展宿主
 //       → revealInExplorer / 打开文件（或变更 diff）→ 回执沿原路返回。
 //
@@ -33,7 +39,7 @@ window.__ModuleLoader__.load({ id: 'dsh-vscode-file-links', factory: (require) =
   var module = { exports: {} }
   var exports = module.exports
 
-  var PLUGIN_VERSION = '0.2.9'
+  var PLUGIN_VERSION = '0.3.0'
   // 父级 webview（VS Code 扩展）的身份标记：iframe name 属性 + 消息 source 字段。
   var HOST_ID = 'dsh-vscode-host'
   var SELF_ID = 'dsh-vscode-file-links'
@@ -133,15 +139,86 @@ window.__ModuleLoader__.load({ id: 'dsh-vscode-file-links', factory: (require) =
   }
 
   /**
-   * 取出链接目标路径：DSH 把路径写在 title 上；带图片预览的链接没有 title，
-   * 退回到链接文字（模型书写的 Markdown label，通常就是同样的相对路径）。
+   * 从链接文本剥出「路径 + 行号」（spec 025 AC-4）。
+   * 支持的行号形状与 DSH Fp() / 宿主 stripLinkLineSuffix 同构：
+   *   `a.ts:12`、`a.ts:12:34`（行:列，取行）、`a.ts:12-20`（范围，取起始行）、
+   *   `a.ts#L12`、`a.ts#L12-L20`。
+   * 没有行号时原样返回（line=0）；`#非行号锚点` 不剥（保持 025 前行为）。
+   * 只认「行号 ≥ 1」——`:0` 不是合法行号，整串按无行号处理。
+   * @param {string} value
+   * @returns {{path: string, line: number}}
    */
-  function pathOfButton(button) {
+  function parsePathLine(value) {
+    var v = typeof value === 'string' ? value : ''
+    if (v === '') return { path: '', line: 0 }
+    var hash = v.indexOf('#')
+    if (hash >= 0) {
+      // #L12 / #L12-L20 形状（不区分大小写）；其它 fragment 原样保留不剥。
+      var hm = /^#L(\d+)(?:-L\d+)?$/i.exec(v.slice(hash))
+      if (hm) {
+        var hp = v.slice(0, hash)
+        var hl = parseInt(hm[1], 10)
+        if (hp !== '' && hl >= 1) return { path: hp, line: hl }
+        return { path: '', line: 0 }
+      }
+      return { path: v, line: 0 }
+    }
+    // :12 / :12:34 / :12-20 —— 取第一个数字（起始行），与 DSH Fp() 的分组一致。
+    var m = /:(\d+)(?::\d+|-\d+)?$/.exec(v)
+    if (m) {
+      var p = v.slice(0, v.length - m[0].length)
+      var n = parseInt(m[1], 10)
+      if (p !== '' && n >= 1) return { path: p, line: n }
+      if (p === '') return { path: '', line: 0 }
+    }
+    return { path: v, line: 0 }
+  }
+
+  /**
+   * href 的 scheme 部分（`package.json:348` → `package.json`，`https://x` → `https`）；
+   * 无 scheme 返回空串。只用于非文件 scheme 黑名单判断，不做路径语义。
+   * @param {string} v
+   * @returns {string}
+   */
+  function schemeOf(v) {
+    var m = /^([a-z][a-z0-9+.-]*):/i.exec(v)
+    return m ? m[1].toLowerCase() : ''
+  }
+
+  // 已知「非文件」scheme 黑名单（spec 025 AC-4）：这些 scheme 即使以 `:数字` 结尾
+  // （tel:123、data:123）也不接管——否则剥掉行号后会把 `tel` 误当本地路径。
+  // 不在名单里的未知 scheme（如 foo:123）接管失败时由宿主回执 ok=false → 回放，
+  // 与不接管的可见行为一致（只是多一次往返），不会「点了没反应」。
+  var NON_FILE_SCHEMES = {
+    http: 1, https: 1, ftp: 1, ftps: 1, file: 1, mailto: 1, tel: 1, sms: 1,
+    data: 1, javascript: 1, vbscript: 1, blob: 1, vscode: 1, 'dsh-app': 1,
+    ws: 1, wss: 1, git: 1, ssh: 1, news: 1, irc: 1, market: 1, callto: 1,
+    skype: 1, zoom: 1, about: 1, chrome: 1, 'view-source': 1
+  }
+
+  /**
+   * 取出链接目标「路径 + 行号」（spec 025）：DSH 把纯路径写在 title 上，而
+   * `path:line` 形式的行号通常只在按钮文字里（oK 组件：title=Fp() 剥好的 path，
+   * 文字=模型书写的原始 label）。title 与文字各剥一次，行号只在「文字剥出的路径
+   * 与 title 对得上」时才认（防错配）；无 title 时退回文字（图片预览链接等）。
+   * @param {HTMLElement} button
+   * @returns {{path: string, line: number}} path 为空串表示不可用
+   */
+  function linkTargetOfButton(button) {
     var title = button.getAttribute('title')
-    if (typeof title === 'string' && looksLikePath(title)) return title.trim()
     var text = button.textContent || ''
-    if (looksLikePath(text)) return text.trim()
-    return ''
+    if (typeof title === 'string' && looksLikePath(title)) {
+      var t = parsePathLine(title.trim())
+      if (t.line === 0 && typeof text === 'string' && text.trim() !== '') {
+        var x = parsePathLine(text.trim())
+        // 文字剥出的路径 = title 或 title 的短标签（spec.md ↔ docs/x/spec.md）才认行号。
+        var shortLabel = t.path.slice(-(x.path.length + 1)) === '/' + x.path
+        if (x.line > 0 && (x.path === t.path || shortLabel)) t.line = x.line
+      }
+      return t
+    }
+    if (looksLikePath(text)) return parsePathLine(text.trim())
+    return { path: '', line: 0 }
   }
 
   function nextToken() {
@@ -155,20 +232,31 @@ window.__ModuleLoader__.load({ id: 'dsh-vscode-file-links', factory: (require) =
   }
 
   /**
-   * 从 anchor 的 href 里取「本地路径」形状；外部链接/锚点/其它 scheme 返回空串
-   * （不接管，保持 DSH 与浏览器默认行为）。
+   * 从 anchor 的 href 里取「本地路径 + 行号」；外部链接/锚点/非本地 scheme 返回
+   * 空 path（不接管，保持 DSH 与浏览器默认行为）。
+   *
+   * spec 025 关键顺序：**先查 scheme 黑名单，再剥行号，最后才做 scheme 形状检查**。
+   * 旧代码直接对整串做 `^[a-z][a-z0-9+.-]*:` 检查，会把 `package.json:348` 这种
+   * 「裸文件名:行号」误判成 scheme 拒掉 → 放任浏览器默认导航 → 面板白屏（真机
+   * 2026-11-27）。剥掉行号后 `package.json` 不再含冒号，形状检查自然通过；而
+   * `https://x/y:12` 剥后仍是 `https://…`，照旧被拒。
    * @param {any} anchor
-   * @returns {string}
+   * @returns {{path: string, line: number}} path 为空串表示不接管
    */
-  function anchorTargetPath(anchor) {
+  function anchorTargetOf(anchor) {
     var href = anchor.getAttribute('href')
-    if (typeof href !== 'string') return ''
+    if (typeof href !== 'string') return { path: '', line: 0 }
     var v = href.trim()
-    if (v === '' || v.charAt(0) === '#') return ''
-    // Windows 盘符（D:/、D:\）是路径；其它 scheme（http:、mailto:、data:、file:、javascript:）一律不管。
-    if (!/^[a-z]:[\\/]/i.test(v) && /^[a-z][a-z0-9+.-]*:/i.test(v)) return ''
-    if (!looksLikePath(v)) return ''
-    return v
+    if (v === '' || v.charAt(0) === '#') return { path: '', line: 0 }
+    // 真 scheme（http/tel/data…）即使以 :数字 结尾也不接管：剥行号后会只剩裸词，
+    // 形状检查拦不住（tel:123 → tel），必须在剥之前按黑名单拒掉。
+    if (NON_FILE_SCHEMES[schemeOf(v)]) return { path: '', line: 0 }
+    var target = parsePathLine(v)
+    var p = target.path
+    if (p === '') return { path: '', line: 0 }
+    if (!/^[a-z]:[\\/]/i.test(p) && /^[a-z][a-z0-9+.-]*:/i.test(p)) return { path: '', line: 0 }
+    if (!looksLikePath(p)) return { path: '', line: 0 }
+    return target
   }
 
   /**
@@ -362,12 +450,13 @@ window.__ModuleLoader__.load({ id: 'dsh-vscode-file-links', factory: (require) =
     return record
   }
 
-  function requestReveal(button, path, change) {
+  function requestReveal(button, path, change, line) {
     var token = nextToken()
     var entry = traceAdd({
       path: path,
       cwd: currentSessionCwd(),
       change: change || null,
+      line: line || 0,
       result: 'pending'
     })
     pending[token] = {
@@ -385,6 +474,8 @@ window.__ModuleLoader__.load({ id: 'dsh-vscode-file-links', factory: (require) =
     // DSH 会话 cwd：相对链接的基准（规格 011）。取不到就不带，宿主退回旧解析。
     if (entry.cwd !== '') message.cwd = entry.cwd
     if (change) message.change = change
+    // 行号（spec 025）：只带正整数；带行号的链接不带 change（不开 diff，AC-3）。
+    if (line > 0) message.line = line
     postToHost(message)
   }
   
@@ -409,25 +500,27 @@ window.__ModuleLoader__.load({ id: 'dsh-vscode-file-links', factory: (require) =
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
     var button = fileLinkButtonOf(event.target)
     if (button) {
-      var path = pathOfButton(button)
-      if (path === '') return
+      var target = linkTargetOfButton(button)
+      if (target.path === '') return
       // 先吞掉这次点击（阻止 React 的委托 handler 调用 DSH 的 openFile），
       // 再由宿主回执决定是否回放；其它 DOM 监听器不受影响。
       event.preventDefault()
       event.stopPropagation()
-      requestReveal(button, path, coordsOf(button))
+      // spec 025 AC-3：带行号的链接不开 diff → 不取轮坐标（change=null）。
+      requestReveal(button, target.path, target.line > 0 ? null : coordsOf(button), target.line)
       return
     }
-    // Issue #32：普通 <a href> 形式的工作区文件链接（本地路径形状才接管）。
+    // Issue #32 + spec 025：普通 <a href> 形式的本地路径/行号链接（本地形状才接管）。
     var anchor = fileLinkAnchorOf(event.target)
     if (!anchor) return
-    var anchorPath = anchorTargetPath(anchor)
-    if (anchorPath === '') return
+    var anchorTarget = anchorTargetOf(anchor)
+    if (anchorTarget.path === '') return
     event.preventDefault()
     event.stopPropagation()
     // anchor 同样走轮级坐标（diff 模式）：轮标记在消息节点祖先上，取不到就为 null，
     // 宿主按无坐标回退 HEAD 对比——与 button 分支同一套语义（规格 013）。
-    requestReveal(anchor, anchorPath, coordsOf(anchor))
+    requestReveal(anchor, anchorTarget.path,
+      anchorTarget.line > 0 ? null : coordsOf(anchor), anchorTarget.line)
   }
   
   function onHostMessage(event) {

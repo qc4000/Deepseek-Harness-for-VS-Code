@@ -497,5 +497,80 @@ console.log('[11] 会话 cwd 上报与诊断日志（规格 011）');
   ok(env2.win.__dshVscodeFileLinks.log()[0].reason === 'no-text', '日志记下失败原因码（断点可定位）');
 }
 
+console.log('[12] 行号链接（spec 025）：形态 A/B 解析、带 line 不取 change、外部形状不接管');
+{
+  // AC-1 形态 A：title 纯路径、文字带行号（DSH oK 组件的真实形状）
+  const env = makeEnv({ name: 'dsh-vscode-host' });
+  env.hostMessage({ source: 'dsh-vscode-host', type: 'ack', fileLinks: true, mode: 'revealAndOpen' });
+  env.dispatchClick(env.makeButton({ title: 'test/a.js', text: 'test/a.js:273' }));
+  const rev = env.posted.filter((m) => m.type === 'reveal')[0];
+  ok(rev.path === 'test/a.js' && rev.line === 273, 'AC-1 形态 A：path 剥行号 + line=273');
+  ok(rev.change === undefined, 'AC-1 带行号不带轮坐标 change（不开 diff 的前提）');
+  env.hostMessage({ source: 'dsh-vscode-host', type: 'reveal-result', token: rev.token, ok: true });
+
+  // AC-4 行号形状（对齐 DSH Fp() 与宿主 stripLinkLineSuffix）：只取起始行
+  const cases = [
+    { text: 'a.ts:12', line: 12 },
+    { text: 'a.ts:12:34', line: 12 },
+    { text: 'a.ts:12-20', line: 12 },
+    { text: 'a.ts#L12', line: 12 },
+    { text: 'a.ts#L12-L20', line: 12 }
+  ];
+  for (const c of cases) {
+    const e2 = makeEnv({ name: 'dsh-vscode-host' });
+    e2.hostMessage({ source: 'dsh-vscode-host', type: 'ack', fileLinks: true, mode: 'revealAndOpen' });
+    e2.dispatchClick(e2.makeButton({ title: 'a.ts', text: c.text }));
+    const r = e2.posted.filter((m) => m.type === 'reveal')[0];
+    ok(r && r.path === 'a.ts' && r.line === c.line, 'AC-4 形状 ' + c.text + ' → path=a.ts, line=' + c.line);
+  }
+
+  // AC-3 diff 模式：带行号仍不取轮坐标（宿主据此跳过 diff）
+  const ctx = {
+    get: (n) => (n === 'sessions'
+      ? { list: { getSnapshot: () => ({ byId: { 'session-l2': { retainedBy: { mainView: 1 } } } }) } }
+      : undefined)
+  };
+  const envD = makeEnv({ name: 'dsh-vscode-host', ctx });
+  envD.hostMessage({ source: 'dsh-vscode-host', type: 'ack', fileLinks: true, mode: 'diffAndOpen', diff: true });
+  envD.dispatchClick(envD.withTurn(envD.makeButton({ title: 'test/a.js', text: 'test/a.js:9' }), 7));
+  const revD = envD.posted.filter((m) => m.type === 'reveal')[0];
+  ok(revD.line === 9 && revD.change === undefined, 'AC-3 diff 模式带行号：有 line、无 change（不开 diff）');
+  // 反向：同模式不带行号仍取坐标（005 不倒退）
+  envD.dispatchClick(envD.withTurn(envD.makeButton({ title: 'test/b.js' }), 8));
+  const revD2 = envD.posted.filter((m) => m.type === 'reveal')[1];
+  ok(revD2.line === undefined && revD2.change && revD2.change.turn === 8, 'AC-3 反向：无行号链接仍带轮坐标（005 行为不变）');
+
+  // AC-2 形态 B：<a href="裸文件名:行号">（白屏元凶：DSH 不挂 onClick、旧插件 scheme 检查拒掉）
+  const envA = makeEnv({ name: 'dsh-vscode-host' });
+  envA.hostMessage({ source: 'dsh-vscode-host', type: 'ack', fileLinks: true, mode: 'revealAndOpen' });
+  const evA = envA.dispatchClick(envA.makeAnchor({ href: 'package.json:348', text: 'package.json:348' }));
+  const revA = envA.posted.filter((m) => m.type === 'reveal')[0];
+  ok(evA.defaultPrevented === true && evA.stopped === true, 'AC-2 形态 B 被接管（阻止浏览器默认导航 → 面板不再白屏）');
+  ok(revA && revA.path === 'package.json' && revA.line === 348, 'AC-2 形态 B：path + line=348');
+  ok(envA.reactCalls.length === 0, 'AC-2 接管后不触发 DSH 自身行为');
+  // anchor 的 #L 形状
+  envA.dispatchClick(envA.makeAnchor({ href: 'docs/x/spec.md#L12' }));
+  const revF = envA.posted.filter((m) => m.type === 'reveal').slice(-1)[0];
+  ok(revF.path === 'docs/x/spec.md' && revF.line === 12, 'AC-4 anchor #L12 剥后缀取起始行');
+
+  // AC-4 负面：带 :数字 的外部 scheme / 锚点仍不接管
+  const beforeNeg = envA.posted.filter((m) => m.type === 'reveal').length;
+  envA.reactCalls.length = 0;
+  envA.dispatchClick(envA.makeAnchor({ href: 'https://example.com/a:12' }));
+  envA.dispatchClick(envA.makeAnchor({ href: 'tel:123' }));
+  envA.dispatchClick(envA.makeAnchor({ href: 'data:123' }));
+  envA.dispatchClick(envA.makeAnchor({ href: '#sec' }));
+  ok(envA.posted.filter((m) => m.type === 'reveal').length === beforeNeg,
+    'AC-4 外部/scheme/锚点形状（即使以 :数字 结尾）一律不接管');
+  ok(envA.reactCalls.length === 4, 'AC-4 以上点击保持默认行为');
+
+  // AC-6 回归：不带行号的按钮不产生 line 字段（025 前行为逐字节一致）
+  const envN = makeEnv({ name: 'dsh-vscode-host' });
+  envN.hostMessage({ source: 'dsh-vscode-host', type: 'ack', fileLinks: true, mode: 'revealAndOpen' });
+  envN.dispatchClick(envN.makeButton({ title: 'src/a.ts' }));
+  const revN = envN.posted.filter((m) => m.type === 'reveal')[0];
+  ok(revN.path === 'src/a.ts' && revN.line === undefined, 'AC-6 无行号按钮不带 line 字段');
+}
+
 console.log('\n全部通过：' + passed + ' 项断言 ✓');
 process.exit(0);
