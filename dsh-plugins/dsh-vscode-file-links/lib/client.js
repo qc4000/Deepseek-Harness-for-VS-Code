@@ -16,6 +16,11 @@
 // 的 scheme 检查同样误拒 → 放任浏览器默认导航 → 面板白屏）。两条形态统一剥出
 // {path, line} 后带 line 上报；带行号的链接一律不开 diff（不取轮坐标）。
 //
+// v0.4.0 起接管「已编辑 N 个文件」变更卡片（spec 026）：命中 data-changed-files
+// 卡片内的 header/文件行按钮时，取 aria-describedby 隐藏 span 的绝对路径 +
+// data-chat-turn 轮坐标，带 card:true 上报——宿主无条件开本轮 diff（P1→P0→L0）。
+// 折叠按钮（aria-expanded）与修饰键点击不接管（后者在 onClickCapture 开头统一放行）。
+//
 // 链路：本插件捕获点击 → window.parent.postMessage → webview 中继 → 扩展宿主
 //       → revealInExplorer / 打开文件（或变更 diff）→ 回执沿原路返回。
 //
@@ -39,7 +44,7 @@ window.__ModuleLoader__.load({ id: 'dsh-vscode-file-links', factory: (require) =
   var module = { exports: {} }
   var exports = module.exports
 
-  var PLUGIN_VERSION = '0.3.0'
+  var PLUGIN_VERSION = '0.4.0'
   // 父级 webview（VS Code 扩展）的身份标记：iframe name 属性 + 消息 source 字段。
   var HOST_ID = 'dsh-vscode-host'
   var SELF_ID = 'dsh-vscode-file-links'
@@ -260,6 +265,54 @@ window.__ModuleLoader__.load({ id: 'dsh-vscode-file-links', factory: (require) =
   }
 
   /**
+   * 事件目标是否落在「已编辑 N 个文件」变更卡片内（spec 026）。
+   * 只认稳定属性 `data-changed-files`（React data-attr）——CSS 类名是 hash 前缀、
+   * aria-label 是本地化文案，两者跨版本都会变，一律不绑。
+   * @param {Node} node
+   * @returns {any} 卡片元素；不在卡片内返回 null
+   */
+  function changedFilesCardOf(node) {
+    if (!node || typeof node.closest !== 'function') return null
+    return node.closest('[data-changed-files]')
+  }
+
+  /**
+   * 取卡片按钮对应的文件绝对路径（spec 026 AC-1/AC-2）。
+   * 路径藏在 `aria-describedby` 指向的隐藏 span 里（React useId，id 形如 `:r1c:-0`）。
+   * 多文件卡片的 header 自带没有 describedby → 兜底取**第一个文件行**的
+   * （对齐 DSH openReview(0)：header 点击停在第一个文件）。
+   * @param {HTMLElement} button 卡片内的 header / 文件行按钮
+   * @param {any} card 卡片根元素
+   * @returns {string} 绝对路径；取不到返回空串（不接管）
+   */
+  function cardPathOf(button, card) {
+    var id = button.getAttribute('aria-describedby')
+    if (!id && card && typeof card.querySelector === 'function') {
+      var first = card.querySelector('[aria-describedby]')
+      id = first && typeof first.getAttribute === 'function' ? first.getAttribute('aria-describedby') : ''
+    }
+    if (!id || typeof document.getElementById !== 'function') return ''
+    var span = document.getElementById(id)
+    var text = span && typeof span.textContent === 'string' ? span.textContent.trim() : ''
+    return looksLikePath(text) ? text : ''
+  }
+
+  /**
+   * 卡片点击的轮坐标 {sessionId, turn}（spec 026 AC-1/AC-8）。
+   * 与 coordsOf 的区别：**不 gated on diffMode**——卡片在任何模式下都要轮级数据；
+   * 拿不到 sessionId 或 turn 就返回 null（不猜轮次，013 语义），宿主按 P0 git 降级。
+   * @param {Node} node 按钮（轮标记在 data-chat-turn 祖先上）
+   * @returns {{sessionId: string, turn: number} | null}
+   */
+  function cardCoords(node) {
+    var sessionId = currentSessionId()
+    if (sessionId === '') return null
+    var turn = turnOf(node)
+    if (turn === 0) return null
+    return { sessionId: sessionId, turn: turn }
+  }
+
+  /**
    * 祖先里没有轮标记时的退路：取文档中「位于该链接之前」的最后一个带标记的行。
    * DSH 的行按轮顺序排列，链接若落在没有标记的包装层里，它逻辑上属于最近的
    * 前一个轮；只读页面上现成的标记（spec 005 第 9 节），不改 DOM。
@@ -450,13 +503,14 @@ window.__ModuleLoader__.load({ id: 'dsh-vscode-file-links', factory: (require) =
     return record
   }
 
-  function requestReveal(button, path, change, line) {
+  function requestReveal(button, path, change, line, card) {
     var token = nextToken()
     var entry = traceAdd({
       path: path,
       cwd: currentSessionCwd(),
       change: change || null,
       line: line || 0,
+      card: card === true,
       result: 'pending'
     })
     pending[token] = {
@@ -476,6 +530,8 @@ window.__ModuleLoader__.load({ id: 'dsh-vscode-file-links', factory: (require) =
     if (change) message.change = change
     // 行号（spec 025）：只带正整数；带行号的链接不带 change（不开 diff，AC-3）。
     if (line > 0) message.line = line
+    // 变更卡片（spec 026）：只带严格 true；宿主据此无条件开本轮 diff。
+    if (card === true) message.card = true
     postToHost(message)
   }
   
@@ -508,6 +564,23 @@ window.__ModuleLoader__.load({ id: 'dsh-vscode-file-links', factory: (require) =
       event.stopPropagation()
       // spec 025 AC-3：带行号的链接不开 diff → 不取轮坐标（change=null）。
       requestReveal(button, target.path, target.line > 0 ? null : coordsOf(button), target.line)
+      return
+    }
+    // 变更卡片（spec 026）：「已编辑 N 个文件」的 header / 文件行 → VS Code 开本轮 diff。
+    // 卡片按钮没有 fileLink class，上面的分支不会命中；DSH 原行为（右侧栏 review）由
+    // 回执失败/超时回放兜底，Ctrl 等修饰键在函数开头已放行（AC-4 逃生口）。
+    var card = changedFilesCardOf(event.target)
+    if (card) {
+      var cardBtn = typeof event.target.closest === 'function' ? event.target.closest('button') : null
+      // 折叠按钮（卡片内唯一带 aria-expanded 的）与「button 不在本卡片内」不接管（AC-3）。
+      if (!cardBtn || changedFilesCardOf(cardBtn) !== card
+          || (typeof cardBtn.hasAttribute === 'function' && cardBtn.hasAttribute('aria-expanded'))) return
+      var cardPath = cardPathOf(cardBtn, card)
+      if (cardPath === '') return
+      event.preventDefault()
+      event.stopPropagation()
+      // 卡片永远不带 line（026 无行号语义）；坐标取不到时 change=null（AC-8：宿主 P0 降级）。
+      requestReveal(cardBtn, cardPath, cardCoords(cardBtn), 0, true)
       return
     }
     // Issue #32 + spec 025：普通 <a href> 形式的本地路径/行号链接（本地形状才接管）。

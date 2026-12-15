@@ -27,11 +27,13 @@ DSH 把对话里的工作区路径渲染成 `<button class="_fileLink_xxx">`（�
 
 1. **三条底线不可破**：① 只在宿主导握手 `ack` 后接管；② 宿主回执成功才吞点击，否则
    `replayClick()` 回放（绝不「点了没反应」）；③ 带 `Ctrl/Cmd/Shift/Alt` 的点击一律不接管。
-2. **只碰文件链接**：`closest('button')` + class 含 `fileLink`；以及本地路径形状的
+2. **只碰文件链接与变更卡片**：`closest('button')` + class 含 `fileLink`；本地路径形状的
    普通 `<a href>`（`anchorTargetOf` 过滤——外部链接、`#锚点`、非本地 scheme 一律返回空 path
    即不接管，Issue #32；spec 025 起先按 scheme 黑名单拒真 scheme、再剥 `:行号` 后缀，
-   避免 `package.json:348` 被误判成 scheme 放任导航白屏）。不改写 DOM、不接管其它点击、
-   不影响 React 委托 handler 之外的监听器。
+   避免 `package.json:348` 被误判成 scheme 放任导航白屏）；以及轮尾「已编辑 N 个文件」
+   卡片的 header/文件行（spec 026——只认稳定属性 `data-changed-files`，不绑 hash 类名与
+   本地化 aria-label；折叠按钮 `aria-expanded` 与卡片外的 button 不接管）。
+   不改写 DOM、不接管其它点击、不影响 React 委托 handler 之外的监听器。
 3. **浏览器兼容**：`lib/client.js` 保持 ES5 风格（`var`、`function`、无箭头函数/可选链），
    因为它在 DSH 页面上下文执行，运行环境由 DSH 前端决定。
 4. **无依赖**：不 import 任何包，只用 `window` / `document` / `navigator`。
@@ -39,7 +41,10 @@ DSH 把对话里的工作区路径渲染成 `<button class="_fileLink_xxx">`（�
    `hello` / `ack` / `reveal` / `reveal-ack` / `reveal-result`；`mode` 用 `revealAndOpen` /
    `diffAndOpen` / `revealOnly`；`change`（仅 diff 模式）用 `{ sessionId, turn }`；
    `line`（spec 025，可选）= **1-based 正整数且 ≤1e8** 的链接行号——中继与宿主各自净化一次
-   （非法值整字段丢弃，按无行号降级），**带 `line` 的 reveal 不带 `change`**（行号链接不开 diff）。
+   （非法值整字段丢弃，按无行号降级），**带 `line` 的 reveal 不带 `change`**（行号链接不开 diff）；
+   `card`（spec 026，可选）= 变更卡片点击标记，**只认严格 `true`**（字符串/数字/对象一律丢弃）——
+   带 `card` 的 reveal 由中继放宽 change 透传（不再要求 diffAndOpen 模式），宿主无条件开本轮
+   diff（P1→P0→L0 三级降级），且**不带 `line`**（卡片无行号语义）。
    ⚠️ `change` **只有「点击所属轮」这一种语义**（规格 013）：拿不到轮标记就整个不带 `change`
    （宿主按 005 AC-7 走 P0 → L0），**不得**再引入 `{sessionId, latest:true}` 之类跨轮坐标——
    它会把「本会话最后一次改动」（往往就是最新一轮）的变更冒充点击所属轮（2026-11-02 真机）；

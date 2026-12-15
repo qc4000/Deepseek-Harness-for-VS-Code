@@ -198,6 +198,7 @@ DSH 被以跨源 iframe 嵌进 VS Code webview 时，webview 的 sandbox 不允�
 | --- | --- |
 | 目标在当前 VS Code 工作区内且存在 | 资源管理器中定位并选中；文件同时用**非预览标签页**打开编辑器（文件夹只定位） |
 | 链接带行号（`src/a.ts:12`、`src/a.ts#L12`，含裸文件名 `package.json:348`） | 打开编辑器并**跳转到该行**；带行号的链接一律不开 diff（即使 `diffAndOpen`），失败时按无行号降级 |
+| 对话轮尾「已编辑 N 个文件」卡片（文件行 / header） | 文件行 → VS Code 打开**该文件的本轮 diff**（并排对比）；header → **第一个文件**的 diff（对齐 DSH `openReview(0)`）。任何模式都接管（`off` 除外），三级降级 P1 轮级 → P0 git → 打开原文件；轮级数据由 `dsh-vscode-changes` 常装保证。按住 `Ctrl` 点击 → 保持 DSH 右侧栏 review 原行为；折叠按钮不接管 |
 | 目标不在工作区内（或不存在） | 自动回落到 DSH 自身行为：在 DSH 侧边栏打开，并在状态栏提示「不在当前 VS Code 工作区内」 |
 | 按住 `Ctrl`/`Cmd`/`Shift`/`Alt` 再点击 | 始终走 DSH 侧边栏（临时绕过接管） |
 | 在系统浏览器里打开 DSH（非面板内） | 完全不介入，行为与以前一致 |
@@ -207,10 +208,13 @@ DSH 被以跨源 iframe 嵌进 VS Code webview 时，webview 的 sandbox 不允�
 
 - 由内置插件 `dsh-vscode-file-links` 在 DSH 页面内**只监听**「文件链接」的点击
   （DSH 的 `MarkdownFileLink` 按钮，`title` 就是链接目标路径；以及本地路径形状的
-  普通 `<a href>`），其余 DOM 一律不碰；
+  普通 `<a href>`），以及轮尾「已编辑 N 个文件」卡片的 header/文件行
+  （按稳定属性 `data-changed-files` 匹配，不绑 hash 类名与本地化文案），
+  其余 DOM 一律不碰；
 - 点击路径经 `postMessage` 逐级转发：DSH 页面 → webview → 扩展宿主；扩展宿主解析路径
   （相对路径对每个工作区文件夹依次尝试，绝对路径与 `../` 越界一律拒绝）并执行
-  `revealInExplorer` / `vscode.open`，再把结果回执原路返回；
+  `revealInExplorer` / `vscode.open`（卡片点击则为并排 diff），再把结果回执原路返回；
+  卡片的轮坐标取自 `data-chat-turn` 祖先 + 当前会话 id，取不到时不猜轮次、降级 git 对比；
 - 插件只在收到面板握手回执（`ack`）后才接管；`off` 时面板不给回执，插件保持惰性；
 - 首次安装/升级该插件后，需点击面板顶部「重启 dsh web」使其加载（扩展会提示）。
 
@@ -230,7 +234,11 @@ DSH 被以跨源 iframe 嵌进 VS Code webview 时，webview 的 sandbox 不允�
 - 同一轮里同一文件被改多次 → 只看得到**净变更**（轮开始 ↔ 轮结束），中间态 DSH 不存；
 - 不同轮各自独立：点第 3 轮的链接得到第 3 轮的增量，不会累积到最新；
 - 历史轮在会话存活期间都能看；**重启 dsh web 或会话释放后**记录消失，自动退回「与 HEAD 的差异」；
-- 二进制文件、单侧超过 1 MiB、本轮没改过的文件：退回普通打开并给出状态栏提示。
+- 二进制文件、单侧超过 1 MiB、本轮没改过的文件：退回普通打开并给出状态栏提示；
+- **shell 直接改动（脚本/`sed`/`mv`）的文件同样能看轮级 diff**（spec 026）：这类改动没有文件工具的
+  捕获记录，扩展会改用 DSH **轮开始/结束的 git 快照**（`summary.snapshot` 的 tree id）从仓库
+  对象库还原两侧全文——与 DSH 侧栏的轮次修改同源同质；仅当快照缺失（无 git / dsh 重启过）
+  才退回下一级。
 - **文件不在当前 VS Code 工作区里也能看**（1.0.7 起）：DSH 改到工作区外（或本轮删除）的文件，
   点击同样给出该轮的并排 diff——两侧内容全部来自 DSH 自己的记录，不从磁盘读那个文件，
   也不在资源管理器定位；取不到记录时仍交给 DSH 侧栏，并在状态栏说明原因。

@@ -17,13 +17,18 @@
 //     作为「轮结束」的内容；同轮多次编辑天然合并为一条净变更，改回原样则不列出
 //     （与 dsh 语义一致）。
 //   - 「本轮改了哪些文件」：仍以 dsh 的 `summary()`（workspace/changes 事件的权威清单）
-//     为准。这样 shell 直接改动（没有 intent 钩子）的文件也能被正确识别，
-//     返回 `unavailable:'no-text'` 让扩展退回「与 HEAD 对比」，而不是误报「没变更」。
+//     为准。这样 shell 直接改动（没有 intent 钩子）的文件也能被正确识别。
+//   - shell 改动的两侧全文（spec 026 AC-11）：intent 钩不到时，出口 summary 的
+//     `snapshot{before,after}`（recorder 轮开始/结束 `git write-tree` 的 tree id，
+//     写进仓库自己的对象库、经公开 summary(seq) 暴露），由扩展用 `git cat-file blob`
+//     自行还原——与 DSH 侧栏的轮次修改同源同质。扩展读不出来才回
+//     `unavailable:'no-text'` 退回「与 HEAD 对比」，而不是误报「没变更」。
 //
-// 路由响应（扩展侧 `parseTurnChangeResponse` 与之对应）：
+// 路由响应（扩展侧 `parseTurnChangeResponse` / `resolveTurnChangeBody` 与之对应）：
 //   400 参数非法 / 404 {error:'released'|'no-record'|'unavailable'} /
 //   200 {matched:false}（该轮没净变更）/ 200 {matched:true, binary|oversized|unavailable:'no-text'} /
-//   200 {matched:true, before, after}（两侧：{kind:'text',text} | {kind:'absent'}）。
+//   200 {matched:true, before, after}（两侧：{kind:'text',text} | {kind:'absent'}）/
+//   200 {matched:true, cwd, path, snapshot:{before,after}}（AC-11 快照形态，扩展读 blob 还原）。
 
 import { readFile } from 'node:fs/promises'
 import nodePath from 'node:path'
@@ -316,7 +321,24 @@ async function handle(ctx, sessions, request) {
       const file = listed[index0]
       const display = typeof file.display === 'string' ? file.display : String(file.path || '')
       const rel = typeof file.path === 'string' ? file.path : ''
-      return capturedResponse(meta, display, pickCapture(state.records.get(turn), cwd, rel))
+      const entry = pickCapture(state.records.get(turn), cwd, rel)
+      if (entry) return capturedResponse(meta, display, entry)
+      // AC-12：清单已标 binary/oversized（git/捕获判定）→ 直接出口旗标，扩展按既有
+      // 语义直落 L0，不再空转 P0——untracked 二进制尤其会被 P0 误开成「空 vs 乱码」。
+      if (file.binary === true) return json(200, { ...meta, matched: true, display, binary: true })
+      if (file.oversized === true) return json(200, { ...meta, matched: true, display, oversized: true })
+      // AC-11：无自捕获（典型 shell 改动，P1 曾只能回 no-text）但 summary 带轮快照
+      // tree id → 出口给扩展自行读仓库对象库还原两侧全文（与 DSH 侧栏同源同质），
+      // 让 shell 改动也能开轮次 diff；扩展读不出来时按 no-text 走既有 P0 → L0。
+      const snap = summary.snapshot
+      if (snap && typeof snap.before === 'string' && snap.before !== ''
+          && typeof snap.after === 'string' && snap.after !== '') {
+        return json(200, {
+          ...meta, matched: true, display, cwd, path: rel,
+          snapshot: { before: snap.before, after: snap.after }
+        })
+      }
+      return capturedResponse(meta, display, null)
     }
   }
   // 清单里没有（工作区外目标、shell 改动等）→ 用我们自己的捕获记录兜底。

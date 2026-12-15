@@ -339,6 +339,69 @@ vscodeStub.workspace.workspaceFolders = [{ uri: fileUri(REPO) }];
   ok(statusMessages.some((t) => t.indexOf('outOfWorkspaceFileAccess') >= 0),
     '失败提示给出开关出路（outOfWorkspaceFileAccess）');
 
+  // ── [5c] 变更卡片：任何模式开本轮 diff（spec 026）──────────────────
+  console.log('[5c] 变更卡片点击（spec 026）');
+  // AC-9 门控纯函数（新纯函数先于调用方存在性断言，红 →绿）
+  ok(typeof I.shouldInstallChangesPlugin === 'function', 'shouldInstallChangesPlugin 已导出');
+  configValues[ACTION_KEY] = 'revealAndOpen';
+  ok(I.shouldInstallChangesPlugin() === true, 'AC-9 revealAndOpen 也安装 changes 插件（卡片常装）');
+  configValues[ACTION_KEY] = 'diffAndOpen';
+  ok(I.shouldInstallChangesPlugin() === true, 'AC-9 diffAndOpen 安装');
+  configValues[ACTION_KEY] = 'off';
+  ok(I.shouldInstallChangesPlugin() === false, 'AC-9 off 不安装（卡片也无接管方）');
+  configValues[ACTION_KEY] = 'revealAndOpen';
+
+  // AC-6：card + revealAndOpen（非 diff 模式）→ 请求轮级数据并开 diff，不普通打开
+  let cardQueried = false;
+  I.setDiffDeps({
+    fetchTurnChange: async () => { cardQueried = true; return { ok: true, turn: 4, display: 'extension.js', before: 'a', after: 'b' }; },
+    readGitHeadBaseline: async () => null
+  });
+  executed.length = 0; received.length = 0;
+  I.handleWebviewMessage({
+    type: 'dsh-reveal-path', token: 'tkC1', path: 'extension.js', card: true,
+    change: { sessionId: 's1', turn: 4 }
+  }, webview);
+  await new Promise((r) => setTimeout(r, 200));
+  ok(cardQueried, 'AC-6 卡片点击请求轮级数据（P1）');
+  ok(executed.some((c) => c[0] === 'vscode.diff'), 'AC-6 revealAndOpen 模式下卡片点击开 diff');
+  ok(!executed.some((c) => c[0] === 'vscode.open'), 'AC-6 开到 diff 后不重复打开原文件');
+  const cardRes = received.filter((m) => m.type === 'dsh-reveal-result');
+  ok(cardRes.length === 1 && cardRes[0].ok === true, 'AC-6 回执 ok=true（不回放）');
+  ok(received.filter((m) => m.type === 'dsh-reveal-accepted').length === 1,
+    'AC-6 卡片也先回「已接单」（P1 取数可能超插件 2.5s 等待）');
+
+  // AC-6 降级：轮级失败 + git 基线失败 → L0 打开原文件，仍 ok=true 不回放
+  I.setDiffDeps({
+    fetchTurnChange: async () => ({ ok: false, reason: 'no-record' }),
+    readGitHeadBaseline: async () => null
+  });
+  executed.length = 0; received.length = 0;
+  I.handleWebviewMessage({
+    type: 'dsh-reveal-path', token: 'tkC2', path: 'extension.js', card: true,
+    change: { sessionId: 's1', turn: 4 }
+  }, webview);
+  await new Promise((r) => setTimeout(r, 200));
+  ok(executed.some((c) => c[0] === 'vscode.open'), 'AC-6 P1/P0 全失败 → L0 打开原文件');
+  const cardRes2 = received.filter((m) => m.type === 'dsh-reveal-result');
+  ok(cardRes2.length === 1 && cardRes2[0].ok === true, 'AC-6 降级成功不回放（ok=true）');
+
+  // AC-7：工作区外文件 + card → 用 DSH 轮级记录出 diff（不读盘，spec 010 边界）
+  I.setDiffDeps({
+    fetchTurnChange: async () => ({ ok: true, turn: 4, display: '../../outside/a.ts', before: 'old\n', after: 'new\n' }),
+    readGitHeadBaseline: async () => null
+  });
+  executed.length = 0; received.length = 0; statusMessages.length = 0;
+  I.handleWebviewMessage({
+    type: 'dsh-reveal-path', token: 'tkC3', path: outsideProbe, card: true,
+    change: { sessionId: 's1', turn: 4 }
+  }, webview);
+  await new Promise((r) => setTimeout(r, 200));
+  const cardRes3 = received.filter((m) => m.type === 'dsh-reveal-result');
+  ok(cardRes3.length === 1 && cardRes3[0].ok === true, 'AC-7 工作区外卡片文件用 DSH 记录出 diff（ok=true）');
+  ok(executed.some((c) => c[0] === 'vscode.diff'), 'AC-7 执行了并排 diff');
+  I.setDiffDeps(null);
+
   console.log('[6] 既有内置插件未被破坏');
   const clip = I.clipboardPluginFiles();
   ok(!!clip['lib/client.js'] && clip['lib/client.js'].includes(I.CLIPBOARD_PLUGIN_NAME), 'dsh-webview-clipboard 生成逻辑保持可用');

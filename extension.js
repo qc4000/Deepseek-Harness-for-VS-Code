@@ -2591,9 +2591,12 @@ ${sidebarToolbarHtml}
             && Math.floor(data.line) === data.line && data.line >= 1 && data.line <= 100000000) {
           reveal.line = data.line;
         }
+        // 变更卡片标记（spec 026 AC-5）：只认严格 true（防字符串/对象注入），原样转发。
+        if (data.card === true) reveal.card = true;
         // 轮坐标只用于在 DSH 的「已记录清单」里查，不参与路径拼接；
-        // 只有 diff 模式才送（其它模式宿主要么不认，要么不取），字段不合规就整条丢掉。
-        var change = fileLinkMode === 'diffAndOpen' ? data.change : null;
+        // 只有 diff 模式**或变更卡片**才送（卡片语义 = 查看改动，与模式解耦，spec 026），
+        // 字段不合规就整条丢掉。
+        var change = (fileLinkMode === 'diffAndOpen' || data.card === true) ? data.change : null;
         if (change && typeof change === 'object'
             && typeof change.sessionId === 'string' && change.sessionId.length > 0 && change.sessionId.length <= 128) {
           var okTurn = typeof change.turn === 'number' && isFinite(change.turn)
@@ -3646,6 +3649,17 @@ function shouldInstallClipboardPlugin() {
   return cfg().get('dshPanel.installClipboardPlugin', true) !== false;
 }
 
+/**
+ * 是否安装内置轮级变更插件 `dsh-vscode-changes`（spec 026 AC-9）。
+ * 旧门控只在 `diffAndOpen` 模式安装；变更卡片点击（spec 026）在**任何模式**下都要
+ * 轮级数据开 diff，故放宽为「文件链接接管未关闭就装」——`off` 时文件链接插件本身
+ * 也不安装（卡片无接管方），无需数据。
+ * @returns {boolean}
+ */
+function shouldInstallChangesPlugin() {
+  return fileLinkAction() !== 'off';
+}
+
 // =====================================================================
 // 快捷键转发（spec 008）：面板内按下的工作台级快捷键转发给 VS Code
 // 架构原因：webview 只把「自身文档」的 keydown 回传 workbench；内层 DSH 是跨源
@@ -4365,9 +4379,9 @@ async function ensureDshPlugins() {
         changed = true;
       }
     }
-    // 内置轮级变更插件（仅宿主半边）：为 diffAndOpen 模式提供「该轮两侧全文」。
-    // 其它模式不安装——不取轮级数据时没有任何用处。
-    if (isDiffMode(fileLinkAction())) {
+    // 内置轮级变更插件（仅宿主半边）：为 diffAndOpen 模式与变更卡片点击（spec 026）
+    // 提供「该轮两侧全文」。off（不接管）时不安装——没有消费方。
+    if (shouldInstallChangesPlugin()) {
       if (await ensureChangesPlugin(profileDir)) {
         changed = true;
       }
@@ -4691,6 +4705,10 @@ function parseTurnChangeResponse(body) {
   if (!turnOk) return { ok: false, reason: 'invalid' };
   // 插件确认该轮改过它、但拿不到两侧全文（典型：shell 直接改动，没有文件工具钩子）。
   if (body.unavailable === 'no-text') return { ok: false, reason: 'no-text', turn: turn };
+  // AC-12：清单旗标（git/捕获判定的二进制与超大）→ 直落对应降级，不再空转 P0——
+  // untracked 二进制走 P0 会被 AC-10 误开成「空 vs 乱码」的 diff。
+  if (body.binary === true) return { ok: false, reason: 'binary', turn: turn };
+  if (body.oversized === true) return { ok: false, reason: 'oversized', turn: turn };
   const before = readChangeSide(body.before);
   const after = readChangeSide(body.after);
   if (before.kind === 'binary' || after.kind === 'binary') return { ok: false, reason: 'binary', turn: turn };
@@ -4706,6 +4724,82 @@ function parseTurnChangeResponse(body) {
     before: before.text,
     after: after.text
   };
+}
+
+/**
+ * 从轮快照 tree 还原两侧全文（spec 026 AC-11）：让 no-text 的 shell 改动也能开轮级 diff。
+ *
+ * 数据与 DSH 侧栏同源：recorder 在轮开始/结束 `git write-tree`（对象写进仓库自己的
+ * 对象库），tree id 经公开的 `summary(seq).snapshot` 暴露。这里用既有 git runner 读
+ * blob——路径按 summary.cwd 折算成仓库相对；文件不在某个 tree（新文件 / 轮末删除）
+ * 按 absent；两侧都 absent 视为数据不一致，交回 no-text 降级（不造空 diff）；
+ * rev-parse 失败 / 路径出库 / 读取不确定一律返回 null，让调用方走既有 P0 → L0。
+ * @param {{cwd?: unknown, path?: unknown, snapshot?: {before?: unknown, after?: unknown}, turn?: unknown, display?: unknown}} body 插件的快照形态响应
+ * @param {{run?: (args: string[]) => Promise<{code: number, stdout: string}>}} [deps] 测试注入的 git runner
+ * @returns {Promise<object | null>} 可直接交给 parseTurnChangeResponse 的响应体；null = 不可用
+ */
+async function materializeSnapshotSides(body, deps) {
+  const d = deps || {};
+  const run = typeof d.run === 'function' ? d.run : (args) => gitRunCode(args);
+  const cwd = body.cwd;
+  const rel = body.path;
+  const snap = body.snapshot;
+  if (typeof cwd !== 'string' || cwd === '' || typeof rel !== 'string' || rel === '') return null;
+  if (!snap || typeof snap.before !== 'string' || snap.before === ''
+      || typeof snap.after !== 'string' || snap.after === '') return null;
+  const top = await run(['-C', cwd, 'rev-parse', '--show-toplevel']);
+  if (!top || top.code !== 0) return null;
+  const root = String(top.stdout || '').trim();
+  if (root === '') return null;
+  const abs = path.resolve(cwd, rel);
+  const repoRel = path.relative(root, abs).replace(/\\/g, '/');
+  // 路径折算出仓库根（../ 越界 / 落在别处）→ 不在 tree 里，按 no-text 交回降级链。
+  if (repoRel === '' || repoRel.startsWith('..') || path.isAbsolute(repoRel)) return null;
+  const readSide = async (tree) => {
+    const spec = tree + ':' + repoRel;
+    const size = await run(['-C', root, 'cat-file', '-s', spec]);
+    if (!size) return null;
+    // 128 = 对象/路径不在该 tree（新文件、轮末删除）；rev-parse 已过，仓库本身是好的。
+    if (size.code !== 0) return { kind: 'absent' };
+    const bytes = Number(String(size.stdout || '').trim());
+    if (!Number.isFinite(bytes) || bytes < 0) return null;
+    // 先看大小再读：绝不把超大 blob 整个拉进内存（与既有 1 MiB 单侧上限一致）。
+    if (bytes > MAX_DIFF_SIDE_BYTES) return { kind: 'oversized' };
+    const blob = await run(['-C', root, 'cat-file', 'blob', spec]);
+    if (!blob || blob.code !== 0) return null; // size 过了但读失败：不确定，不造 diff
+    const text = blob.stdout;
+    if (hasNulByte(text)) return { kind: 'binary' };
+    return { kind: 'text', text };
+  };
+  const before = await readSide(snap.before);
+  if (before === null) return null;
+  const after = await readSide(snap.after);
+  if (after === null) return null;
+  if (before.kind === 'absent' && after.kind === 'absent') return null; // 两侧都不在：数据不一致
+  return { turn: body.turn, matched: true, display: body.display, before, after };
+}
+
+/**
+ * 把插件路由的响应体解析成取数结果（spec 026 AC-11/12）。
+ * 快照形态（`snapshot` tree id）先还原两侧全文再走既有解析；还原不出来按 no-text
+ * 交回降级链（P0 → L0）——新形态只可能让结果更接近轮级，绝不崩、绝不误报「没变更」。
+ * 老插件不发 snapshot → 行为与 026 前逐字节一致。
+ * @param {unknown} body 插件路由的 JSON 响应体
+ * @param {{run?: (args: string[]) => Promise<{code: number, stdout: string}>}} [deps] 测试注入的 git runner
+ * @returns {Promise<{ok: true, turn: number, display: string, before: string, after: string} | {ok: false, reason: string, turn?: number}>}
+ */
+async function resolveTurnChangeBody(body, deps) {
+  if (body && typeof body === 'object' && body.snapshot) {
+    let materialized = null;
+    try {
+      materialized = await materializeSnapshotSides(body, deps);
+    } catch {
+      materialized = null;
+    }
+    if (materialized) return parseTurnChangeResponse(materialized);
+    return parseTurnChangeResponse({ turn: body.turn, matched: true, display: body.display, unavailable: 'no-text' });
+  }
+  return parseTurnChangeResponse(body);
 }
 
 /** 注册 dsh-diff 虚拟文档 provider（幂等；老 VS Code 缺 API 时静默跳过）。 */
@@ -4794,7 +4888,8 @@ async function fetchTurnChange(coord, fsPath) {
     if (e && e.message === 'timeout') return { ok: false, reason: 'timeout' };
     return { ok: false, reason: 'error' };
   }
-  return parseTurnChangeResponse(body);
+  // spec 026 AC-11：快照形态先还原两侧全文（shell 改动的轮级 diff），其余原样解析。
+  return resolveTurnChangeBody(body);
 }
 
 /**
@@ -4858,8 +4953,38 @@ async function readGitHeadBaseline(uri, deps) {
   const diff = await run(['-C', root, 'diff', '--quiet', 'HEAD', '--', rel]);
   if (!diff) return null;
   // 0 = 无未提交改动；1 = 有改动；128 = 没有 HEAD（空仓库，整份算新增）。
-  if (diff.code === 0) return null;
-  if (diff.code !== 1 && diff.code !== 128) return null;
+  if (diff.code !== 1 && diff.code !== 128) {
+    if (diff.code !== 0) return null;
+    // spec 026 AC-10（真机 2026-12-10）：`git diff HEAD` **不比较未跟踪文件**——
+    // untracked 新文件恒返回 0（假阴性），旧代码据此判「与 HEAD 无差异」return null，
+    // 于是「轮级 no-text → 降级 P0」对新增文件必然再失败、落 L0 只开原文件。
+    // 追加 cat-file -e 探测：真在 HEAD 中 → 确无改动 null；不在（新增未跟踪）→
+    // 按「左侧空」的新增处理，开出空 vs 当前的完整新增 diff。
+    const probe = await run(['-C', root, 'cat-file', '-e', 'HEAD:' + rel]);
+    if (!probe) return null;
+    if (probe.code === 0) return null;
+    // 只认 128（实测：fatal: path … not in 'HEAD' → 128 = HEAD 中确实没有该对象）
+    // 才按新增处理；其它意外错误码保守 return null——宁可退回打开原文件，
+    // 也不凭不明错误造出一份可能错的 diff。
+    if (probe.code !== 128) return null;
+    // AC-12 二进制加固：新增未跟踪文件按 absent 造 diff 前，先看工作区文件前 8 KiB——
+    // 含 NUL（图片等二进制）→ null 落 L0 普通打开，绝不开出「空 vs 乱码」的 diff。
+    let head = null;
+    try {
+      const fh = await fs.promises.open(file, 'r');
+      try {
+        const buf = Buffer.alloc(8192);
+        const rd = await fh.read(buf, 0, 8192, 0);
+        head = buf.subarray(0, rd.bytesRead);
+      } finally {
+        await fh.close().catch(() => {});
+      }
+    } catch {
+      return null;
+    }
+    if (head.includes(0)) return null;
+    return { kind: 'absent', text: '' };
+  }
   const blob = await run(['-C', root, 'show', 'HEAD:' + rel]);
   if (!blob) return null;
   if (blob.code !== 0) return { kind: 'absent', text: '' };
@@ -4930,7 +5055,17 @@ async function openDiffFor(uri, changeRaw, deps) {
   } catch {
     base = null;
   }
-  if (!base) return false;
+  if (!base) {
+    // spec 026 AC-10：P0 也失败落 L0 时必须说明原因与结果——P1 的提示是「已退回与
+    // HEAD 对比」，若到这里静默打开原文件，提示与最终结果不符，用户不知道为什么没 diff
+    // （真机 2026-12-10：untracked 新文件两级连败，只见「打开了文件」不见任何解释）。
+    vscode.window.setStatusBarMessage(
+      tr('与 HEAD 对比也不可用（没有未提交改动或不是 git 仓库），已打开原文件',
+        'A diff against HEAD is also unavailable (no uncommitted changes, or not a git repo); the original file was opened'),
+      8000
+    );
+    return false;
+  }
   const text = base.kind === 'absent' ? '' : String(base.text || '');
   const left = storeDiffDoc('head-' + path.basename(uri.fsPath), text);
   await vscode.commands.executeCommand('vscode.diff', left, uri, buildDiffTitle(uri.fsPath, 'head'), { preview: false, preserveFocus: false });
@@ -5158,7 +5293,11 @@ function notifyOutOfWorkspaceLink(rawPath, reason) {
  * 行号链接（spec 025）：msg.line 合法时打开并选中该行，且**跳过一切 diff 分支**
  * （即使 diffAndOpen、即使带 change 坐标）——「跳到那一行」与「看这轮变更」是两种意图，
  * 行号链接只承诺前者。line 非法按无行号降级，行为与 025 前逐字节一致。
- * @param {{token?: unknown, path?: unknown, change?: unknown, line?: unknown}} msg
+ *
+ * 变更卡片（spec 026）：msg.card === true 时**无条件开本轮 diff**（与模式解耦——
+ * 卡片语义本就是「查看改动」），P1 轮级 → P0 git → L0 打开原文件三级降级；工作区外
+ * 优先走 010 的「DSH 记录出 diff、不读盘」。失败回执 → 插件回放 = DSH 右侧栏 review。
+ * @param {{token?: unknown, path?: unknown, change?: unknown, line?: unknown, card?: unknown}} msg
  * @param {any} webview 发起请求的 webview（侧边栏视图或编辑器标签页）
  */
 async function revealWorkspaceTarget(msg, webview) {
@@ -5168,6 +5307,8 @@ async function revealWorkspaceTarget(msg, webview) {
   const dshCwd = typeof msg.cwd === 'string' ? msg.cwd : '';
   // 行号（spec 025）：中继已净化过一次，这里再净化一次（双重防线）；null = 无行号。
   const line = sanitizeLinkLine(msg.line);
+  // 变更卡片（spec 026）：只认严格 true（中继已净化，这里二次防线）。
+  const card = msg.card === true;
   let target = null;
   if (action !== 'off') {
     target = await resolveWorkspaceTarget(msg.path, dshCwd);
@@ -5178,8 +5319,8 @@ async function revealWorkspaceTarget(msg, webview) {
       replyRevealResult(webview, token, false);
       return;
     }
-    // 行号链接（spec 025 AC-3）不开 diff：跳过轮级 diff 尝试，直接走普通打开兜底。
-    if (line === null && isDiffMode(action)) {
+    // 卡片与 diff 模式都要轮级 diff（卡片语义 = 查看改动，与模式解耦，spec 026 AC-5）。
+    if (card || (line === null && isDiffMode(action))) {
       const attempt = await openOutOfWorkspaceDiff(msg.path, msg.change, dshCwd);
       if (attempt.ok === true) {
         replyRevealResult(webview, token, true);
@@ -5206,7 +5347,14 @@ async function revealWorkspaceTarget(msg, webview) {
   }
   await vscode.commands.executeCommand('revealInExplorer', target.uri);
   if (target.kind === 'file') {
-    if (line !== null && fileLinkAction() !== 'revealOnly') {
+    if (card) {
+      // 变更卡片（spec 026 AC-1/AC-6）：无条件开本轮 diff；三级全失败才退回打开原文件
+      //（L0 也算成功——回执 ok=true，插件不回放）。
+      const opened = await openDiffFor(target.uri, msg.change);
+      if (!opened) {
+        await vscode.commands.executeCommand('vscode.open', target.uri, { preview: false, preserveFocus: false });
+      }
+    } else if (line !== null && fileLinkAction() !== 'revealOnly') {
       // 行号链接（spec 025 AC-1/AC-3）：定位 + 打开跳行，不进 diff 分支。
       await openFileAtLine(target.uri, line);
     } else if (isDiffMode(fileLinkAction())) {
@@ -5715,7 +5863,9 @@ function handleWebviewMessage(msg, webview) {
     }
   } else if (msg && msg.type === 'dsh-reveal-path') {
     const token = typeof msg.token === 'string' ? msg.token.slice(0, 64) : '';
-    if (isDiffMode(fileLinkAction()) && webview && typeof webview.postMessage === 'function') {
+    // 卡片点击（spec 026）同样可能走轮级取数（P1 1.5s + P0 git 4s > 插件默认 2.5s 等待），
+    // 与 diff 模式一样先回「已接单」，页面据此放宽到 DIFF_TIMEOUT_MS。
+    if ((isDiffMode(fileLinkAction()) || msg.card === true) && webview && typeof webview.postMessage === 'function') {
       // 轮级取数可能超过插件默认的 2.5 s 等待：先回「已接单」，页面据此放宽到
       // DIFF_TIMEOUT_MS，避免超时回放导致「diff 与 DSH 侧栏同时打开」。
       try { webview.postMessage({ type: 'dsh-reveal-accepted', token: token }); } catch { /* 面板已销毁 */ }
@@ -8122,6 +8272,8 @@ module.exports.__internals = {
   normalizeChangeCandidates,
   buildDiffTitle,
   parseTurnChangeResponse,
+  materializeSnapshotSides,
+  resolveTurnChangeBody,
   change404Reason,
   storeDiffDoc,
   diffDocCount,
@@ -8158,6 +8310,7 @@ module.exports.__internals = {
   workspacePinPath,
   isValidWorkspacePinPath,
   ensureChangesPlugin,
+  shouldInstallChangesPlugin,
   sidebarPolicy,
   sidebarUiState,
   applyLocale,

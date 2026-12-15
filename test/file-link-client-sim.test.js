@@ -58,6 +58,8 @@ function makeEnv(options = {}) {
     // 父级（VS Code 面板 webview）：插件只往这里 postMessage
     : { isParent: true, postMessage: (payload) => posted.push(payload) };
 
+  // aria-describedby 指向的隐藏 span（spec 026：卡片文件行的绝对路径藏在这里）。
+  const spans = {};
   const document = {
     addEventListener: (type, fn, capture) => docCapture.push({ type, fn, capture }),
     removeEventListener: (type, fn) => {
@@ -65,7 +67,9 @@ function makeEnv(options = {}) {
       if (i >= 0) docCapture.splice(i, 1);
     },
     // 轮标记行（DSH 消息节点外层带 data-chat-turn）；无 rows 时返回空表。
-    querySelectorAll: (sel) => (String(sel).indexOf('data-chat-turn') >= 0 ? (options.rows || []).slice() : [])
+    querySelectorAll: (sel) => (String(sel).indexOf('data-chat-turn') >= 0 ? (options.rows || []).slice() : []),
+    // aria-describedby 指向的隐藏 span（spec 026：卡片文件行的绝对路径藏在这里）。
+    getElementById: (id) => (Object.prototype.hasOwnProperty.call(spans, id) ? spans[id] : null)
   };
 
   /** 派发一次点击：document 捕获阶段 → （未被 stopPropagation 时）DSH 的委托 handler。 */
@@ -138,6 +142,66 @@ function makeEnv(options = {}) {
     };
   }
 
+  /**
+   * 仿 DSH「已编辑 N 个文件」变更卡片（spec 026，对齐 ChangedFiles.tsx 的 DOM 约定）：
+   * - 卡片根带 data-changed-files；CSS 类名是 hash（不仿真，插件不得依赖）；
+   * - 每个文件行是 button，aria-describedby 指向隐藏 span（绝对路径）；
+   * - 多文件 header 无 aria-describedby（取路径时兜底第一个文件行）；单文件 header 有；
+   * - 折叠按钮是卡片内唯一带 aria-expanded 的 button。
+   * @param {{files: string[], single?: boolean}} opts files = 各文件的绝对路径
+   * @returns {{card: any, header: any, rows: any[], toggle: any, spanOf: (i: number) => any}}
+   */
+  function makeChangedCard(opts = {}) {
+    const files = opts.files || [];
+    const single = opts.single === true;
+    const card = {
+      nodeType: 1,
+      tagName: 'DIV',
+      getAttribute: (n) => (n === 'data-changed-files' ? 'true' : null),
+      closest: (sel) => (sel === '[data-changed-files]' ? card : null)
+    };
+    const mkButton = (attrs, describedByIndex) => {
+      const btn = {
+        nodeType: 1,
+        tagName: 'BUTTON',
+        attrs,
+        getAttribute: (n) => (Object.prototype.hasOwnProperty.call(attrs, n) ? attrs[n] : null),
+        hasAttribute: (n) => Object.prototype.hasOwnProperty.call(attrs, n),
+        closest: (sel) => {
+          if (sel === 'button') return btn;
+          if (sel === '[data-changed-files]') return card;
+          return null; // 'a[href]' 等一律不命中
+        },
+        click: () => dispatchClick(btn)
+      };
+      if (describedByIndex !== undefined && describedByIndex !== null) {
+        const spanId = ':r1c:-' + describedByIndex;
+        spans[spanId] = { textContent: files[describedByIndex] };
+        btn.attrs['aria-describedby'] = spanId;
+      }
+      return btn;
+    };
+    // header：单文件卡片自带 describedby（源码 line 52/75）；多文件没有。
+    const header = mkButton({ 'aria-label': single ? '查看 x 的改动' : '在侧边栏查看本轮改动' }, single ? 0 : null);
+    // 文件行：每个都有 describedby → 隐藏 span 存绝对路径。
+    const rows = single ? [] : files.map((_, i) => mkButton({ 'aria-label': '查看 f 的改动' }, i));
+    // 折叠按钮：卡片内唯一带 aria-expanded 的。
+    const toggle = mkButton({ 'aria-expanded': 'false', 'aria-label': '展开其余 N 个会话' });
+    // 卡片内查找：querySelector('[aria-describedby]') → 第一个文件行（header 兜底用）。
+    card.querySelector = (sel) => {
+      if (sel === '[aria-describedby]') {
+        const all = [header, ...rows];
+        return all.find((b) => b.hasAttribute('aria-describedby')) || null;
+      }
+      return null;
+    };
+    // 让行按钮的 closest('button') 之后还能向上走到卡片（turnOf 走 parentElement）。
+    for (const r of rows) r.parentElement = card;
+    header.parentElement = card;
+    toggle.parentElement = card;
+    return { card, header, rows, toggle };
+  }
+
   /** 把某来源的消息交给插件（默认来自父级 webview）。 */
   function hostMessageFrom(source, data) {
     const event = { source, data };
@@ -178,7 +242,7 @@ function makeEnv(options = {}) {
     return button;
   }
 
-  return { win, posted, dispatchClick, makeButton, makeChild, withTurn, makeAnchor, makeAnchorChild, hostMessage, hostMessageFrom, runTimers, reactCalls, timers, dispose: () => disposed && disposed() };
+  return { win, posted, dispatchClick, makeButton, makeChild, withTurn, makeAnchor, makeAnchorChild, makeChangedCard, hostMessage, hostMessageFrom, runTimers, reactCalls, timers, dispose: () => disposed && disposed() };
 }
 
 console.log('[1] 未握手（宿主未 ack）：完全不介入');
@@ -570,6 +634,78 @@ console.log('[12] 行号链接（spec 025）：形态 A/B 解析、带 line 不�
   envN.dispatchClick(envN.makeButton({ title: 'src/a.ts' }));
   const revN = envN.posted.filter((m) => m.type === 'reveal')[0];
   ok(revN.path === 'src/a.ts' && revN.line === undefined, 'AC-6 无行号按钮不带 line 字段');
+}
+
+console.log('[13] 变更卡片点击（spec 026）：文件行/header → 本轮 diff、折叠与修饰键不接管');
+{
+  const ctx = { uiSession: { current: { getSnapshot: () => ({ key: 'session-card' }) } } };
+  const files = ['/w/repo/docs/TESTING.md', '/w/repo/test/a.test.js'];
+
+  // AC-1 文件行：接管 + 绝对路径 + 轮坐标 + card:true，回执 ok 不回放
+  const env = makeEnv({ name: 'dsh-vscode-host', ctx });
+  env.hostMessage({ source: 'dsh-vscode-host', type: 'ack', fileLinks: true, mode: 'revealAndOpen' });
+  const c1 = env.makeChangedCard({ files });
+  env.withTurn(c1.rows[0], 4);
+  const ev1 = env.dispatchClick(c1.rows[0]);
+  const rev1 = env.posted.filter((m) => m.type === 'reveal');
+  ok(ev1.defaultPrevented === true && ev1.stopped === true, 'AC-1 文件行被接管（preventDefault + stopPropagation）');
+  ok(rev1.length === 1 && rev1[0].path === '/w/repo/docs/TESTING.md', 'AC-1 隐藏 span 的绝对路径被转发');
+  ok(rev1[0].card === true, 'AC-1 reveal 带 card:true');
+  ok(rev1[0].change && rev1[0].change.turn === 4 && rev1[0].change.sessionId === 'session-card',
+    'AC-1 带轮坐标 {sessionId, turn}（data-chat-turn 祖先 + uiSession）');
+  ok(env.reactCalls.length === 0, 'AC-1 DSH 原行为被阻断');
+  env.hostMessage({ source: 'dsh-vscode-host', type: 'reveal-result', token: rev1[0].token, ok: true });
+  ok(env.reactCalls.length === 0, 'AC-1 回执 ok=true 不回放');
+
+  // AC-2 多文件 header（自身无 aria-describedby）→ 取第一个文件行的路径
+  const env2 = makeEnv({ name: 'dsh-vscode-host', ctx });
+  env2.hostMessage({ source: 'dsh-vscode-host', type: 'ack', fileLinks: true, mode: 'revealAndOpen' });
+  const c2 = env2.makeChangedCard({ files });
+  env2.withTurn(c2.header, 4);
+  env2.dispatchClick(c2.header);
+  const rev2 = env2.posted.filter((m) => m.type === 'reveal')[0];
+  ok(rev2 && rev2.path === files[0] && rev2.card === true,
+    'AC-2 多文件 header 取第一个文件的路径（对齐 DSH openReview(0)）');
+
+  // AC-2 单文件卡片：header 自带 aria-describedby → 同一取路径逻辑
+  const env3 = makeEnv({ name: 'dsh-vscode-host', ctx });
+  env3.hostMessage({ source: 'dsh-vscode-host', type: 'ack', fileLinks: true, mode: 'revealAndOpen' });
+  const c3 = env3.makeChangedCard({ files: ['/w/repo/only.ts'], single: true });
+  env3.withTurn(c3.header, 2);
+  env3.dispatchClick(c3.header);
+  const rev3 = env3.posted.filter((m) => m.type === 'reveal')[0];
+  ok(rev3 && rev3.path === '/w/repo/only.ts' && rev3.card === true, 'AC-2 单文件 header 自带 describedby 取自身路径');
+
+  // AC-3 折叠按钮（卡片内唯一带 aria-expanded 的）不接管
+  const env4 = makeEnv({ name: 'dsh-vscode-host', ctx });
+  env4.hostMessage({ source: 'dsh-vscode-host', type: 'ack', fileLinks: true, mode: 'revealAndOpen' });
+  const c4 = env4.makeChangedCard({ files });
+  const ev4 = env4.dispatchClick(c4.toggle);
+  ok(env4.posted.filter((m) => m.type === 'reveal').length === 0, 'AC-3 折叠按钮不发 reveal');
+  ok(ev4.defaultPrevented === false && env4.reactCalls.length === 1, 'AC-3 折叠按钮保持 DSH 原行为（展开/收起照常）');
+
+  // AC-4 修饰键逃生口：Ctrl 点击文件行 → 不接管（DSH 右侧栏 review 照常）
+  const env5 = makeEnv({ name: 'dsh-vscode-host', ctx });
+  env5.hostMessage({ source: 'dsh-vscode-host', type: 'ack', fileLinks: true, mode: 'revealAndOpen' });
+  const c5 = env5.makeChangedCard({ files });
+  env5.dispatchClick(c5.rows[0], { ctrlKey: true });
+  ok(env5.posted.filter((m) => m.type === 'reveal').length === 0 && env5.reactCalls.length === 1,
+    'AC-4 Ctrl+点击不接管（DSH review 照常打开）');
+
+  // AC-8 拿不到 sessionId/turn → 不带 change 但仍带 card:true（宿主按 P0 git 降级）
+  const env6 = makeEnv({ name: 'dsh-vscode-host' });
+  env6.hostMessage({ source: 'dsh-vscode-host', type: 'ack', fileLinks: true, mode: 'revealAndOpen' });
+  const c6 = env6.makeChangedCard({ files });
+  env6.dispatchClick(c6.rows[0]);
+  const rev6 = env6.posted.filter((m) => m.type === 'reveal')[0];
+  ok(rev6 && rev6.card === true && rev6.change === undefined, 'AC-8 无坐标 → 无 change 但仍带 card:true（不猜轮次）');
+
+  // AC-5 反向：普通文件链接不带 card 字段（025 行为逐字节不变）
+  const env7 = makeEnv({ name: 'dsh-vscode-host', ctx });
+  env7.hostMessage({ source: 'dsh-vscode-host', type: 'ack', fileLinks: true, mode: 'revealAndOpen' });
+  env7.dispatchClick(env7.makeButton({ title: 'src/plain.ts' }));
+  const rev7 = env7.posted.filter((m) => m.type === 'reveal')[0];
+  ok(rev7 && rev7.card === undefined && rev7.path === 'src/plain.ts', '普通文件链接不带 card 字段（025 行为不变）');
 }
 
 console.log('\n全部通过：' + passed + ' 项断言 ✓');

@@ -95,14 +95,16 @@ function makeCtx() {
 }
 
 /** 造一份 summary（真机 workspace/changes 事件对应的权威清单）。 */
-function setSummary(built, seq, turn, files, root) {
+function setSummary(built, seq, turn, files, root, snapshot) {
   built.summaries.set(seq, {
     turn,
     cwd: root === undefined ? cwd : root,
     files: files.map((f) => ({ path: f, display: f, added: 1, deleted: 1 })),
     total: files.length,
     added: files.length,
-    deleted: files.length
+    deleted: files.length,
+    // spec 026 AC-11：轮开始/结束的 git tree id（真机由 recorder 的 snapshotTree 写入）。
+    ...(snapshot ? { snapshot } : {})
   });
 }
 
@@ -272,6 +274,34 @@ async function call(routes, query) {
   setSummary(built, 50, 1, ['src/shell.sh']);
   r = await call(built.routes, { sessionId: 's3', turn: '1', path: path.join(cwd, 'src/shell.sh') });
   ok(r.status === 200 && r.body.matched === true && r.body.unavailable === 'no-text', '清单里有但无捕获 → matched=true + unavailable=no-text');
+
+  // ── [8b] 轮快照出口与旗标短路（spec 026 AC-11/12）─────────────
+  // 真机（2026-12-10）：shell 改动 P1 no-text → 扩展退 P0，而 DSH 侧栏的轮次修改
+  // 数据源是轮开始 git 快照——它经公开 summary(seq).snapshot 暴露，插件把它出口给
+  // 扩展自行读 blob，还原两侧全文（与侧栏同源同质）。
+  console.log('[8b] 轮快照出口与 binary/oversized 旗标（spec 026 AC-11/12）');
+  const treeA = 'a'.repeat(40);
+  const treeB = 'b'.repeat(40);
+  setSummary(built, 50, 1, ['src/shell.sh'], undefined, { before: treeA, after: treeB });
+  r = await call(built.routes, { sessionId: 's3', turn: '1', path: path.join(cwd, 'src/shell.sh') });
+  ok(r.status === 200 && r.body.matched === true && !r.body.unavailable
+    && r.body.snapshot && r.body.snapshot.before === treeA && r.body.snapshot.after === treeB,
+  'AC-11 无捕获但 summary 带轮快照 → 出口 snapshot 形态（两个 tree id）');
+  ok(r.body.cwd === cwd && r.body.path === 'src/shell.sh' && r.body.display === 'src/shell.sh',
+    'AC-11 附 cwd 与清单内路径（扩展据此折算仓库相对路径）');
+
+  // AC-12：binary/oversized 旗标先于 snapshot 短路（扩展直落 L0，不再空转 P0）
+  const sum50 = built.summaries.get(50);
+  sum50.files[0].binary = true;
+  r = await call(built.routes, { sessionId: 's3', turn: '1', path: path.join(cwd, 'src/shell.sh') });
+  ok(r.body.binary === true && !r.body.unavailable && !r.body.snapshot,
+    'AC-12 binary 旗标 → 直接回 binary（优先于 snapshot 出口）');
+  delete sum50.files[0].binary;
+  sum50.files[0].oversized = true;
+  r = await call(built.routes, { sessionId: 's3', turn: '1', path: path.join(cwd, 'src/shell.sh') });
+  ok(r.body.oversized === true && !r.body.unavailable && !r.body.snapshot,
+    'AC-12 oversized 旗标 → 直接回 oversized');
+  delete sum50.files[0].oversized;
 
   // ── [9] 会话释放 / 旧 dsh ─────────────────────────────────────
   console.log('[9] 会话释放与旧 dsh（AC-4/10）');

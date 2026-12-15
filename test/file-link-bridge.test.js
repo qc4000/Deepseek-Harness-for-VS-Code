@@ -287,6 +287,37 @@ function makeWebviewRealm(mode) {
     ok(wv.toHost[wv.toHost.length - 1].line === undefined, 'line=1e8+1 非法丢弃');
   }
 
+  console.log('[9] 变更卡片字段中继（spec 026 AC-5）');
+  {
+    const wv = makeWebviewRealm('revealAndOpen');
+    // card:true → 非 diff 模式也透传 change 与 card（026 为 card 放宽旧规则）
+    wv.fromPlugin({ source: 'dsh-vscode-file-links', type: 'reveal', token: 'tk-c1', path: '/w/a.ts', card: true, change: { sessionId: 's1', turn: 4 } });
+    ok(wv.toHost[0].card === true, 'card:true 透传给宿主');
+    ok(wv.toHost[0].change && wv.toHost[0].change.sessionId === 's1' && wv.toHost[0].change.turn === 4,
+      'card:true 时非 diff 模式也透传 change（026 放宽）');
+
+    // 非 card 且非 diff 模式 → change 仍丢（005 不倒退）
+    wv.fromPlugin({ source: 'dsh-vscode-file-links', type: 'reveal', token: 'tk-c2', path: '/w/b.ts', change: { sessionId: 's1', turn: 4 } });
+    const plain = wv.toHost[1];
+    ok(plain.change === undefined && plain.card === undefined, '非 card 且非 diff 模式：change 仍被丢弃（005 不倒退）');
+
+    // card 非严格 true → 整字段丢弃（含其 change，防非布尔注入）
+    const bads = ['true', 1, {}];
+    for (const bad of bads) {
+      const before = wv.toHost.length;
+      wv.fromPlugin({ source: 'dsh-vscode-file-links', type: 'reveal', token: 'tk-cb', path: '/w/c.ts', card: bad, change: { sessionId: 's1', turn: 4 } });
+      const last = wv.toHost[wv.toHost.length - 1];
+      ok(wv.toHost.length === before + 1 && last.card === undefined && last.change === undefined,
+        'card 非严格 true（' + JSON.stringify(bad) + '）→ card 与 change 均丢弃');
+    }
+
+    // diff 模式下 card 照常（两个字段都在）
+    const wvD = makeWebviewRealm('diffAndOpen');
+    wvD.fromPlugin({ source: 'dsh-vscode-file-links', type: 'reveal', token: 'tk-c3', path: '/w/d.ts', card: true, change: { sessionId: 's1', turn: 4 } });
+    ok(wvD.toHost[0].card === true && wvD.toHost[0].change && wvD.toHost[0].change.turn === 4,
+      'diff 模式下 card 与 change 照常透传');
+  }
+
   console.log('\n全部通过：' + passed + ' 项断言 ✓');
   process.exit(0);
 })().catch((e) => {

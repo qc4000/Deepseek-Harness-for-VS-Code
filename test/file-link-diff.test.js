@@ -261,11 +261,25 @@ async function runCase(change, deps) {
   ok(!!r.diffCall && r.diffCall[3] === 'extension.js · 与 HEAD 的差异', 'latest 坐标走 P0（005 AC-7 降级）');
 
   // P0 也没有 → L0
+  statusMessages.length = 0;
   r = await runCase(null, {
     fetchTurnChange: async () => ({ ok: false, reason: 'no-change' }),
     readGitHeadBaseline: async () => null
   });
   ok(r.opened === false && !r.diffCall && !r.openCall, 'P0 不可用 → 返回 false（调用方 vscode.open）');
+  // spec 026 补（真机 2026-12-10）：P0 也失败落 L0 时原来**没有任何提示**，而 P1 的
+  // 「已退回与 HEAD 对比」与最终结果（打开原文件）不符——用户不知道为什么没 diff。
+  ok(statusMessages.some((t) => t.includes('HEAD') && t.includes('原文件')),
+    'AC-10 L0 落空时状态栏说明原因与结果（与 HEAD 对比不可用 → 打开原文件）');
+
+  // 无坐标直达 P0 且 P0 失败 → 同样要有 L0 提示（此路径 P1 从未弹过提示）
+  statusMessages.length = 0;
+  r = await runCase(null, {
+    fetchTurnChange: async () => { throw new Error('should not query'); },
+    readGitHeadBaseline: async () => null
+  });
+  ok(r.opened === false && statusMessages.some((t) => t.includes('HEAD') && t.includes('原文件')),
+    'AC-10 无坐标 + P0 失败 → 也给 L0 提示（P1 从未弹过，不能静默）');
 
   // ── [4] git 基线判定（注入假 runner） ────────────────────────
   console.log('[4] git 基线与体积/二进制判定');
@@ -275,6 +289,9 @@ async function runCase(change, deps) {
     const key = args[args.length - 1];
     if (args.includes('rev-parse')) return map.top === undefined ? { code: 128, stdout: '', stderr: '' } : { code: 0, stdout: map.top + '\n', stderr: '' };
     if (args.includes('--quiet')) return { code: map.diffCode, stdout: '', stderr: '' };
+    // cat-file -e HEAD:<rel>：探「HEAD 里有没有这个文件」（spec 026 untracked 假阴性修复）。
+    // 默认 code 0 = 文件在 HEAD 中（已跟踪），与现有「已跟踪 + 无改动 → null」断言兼容。
+    if (args.includes('cat-file')) return { code: map.catCode === undefined ? 0 : map.catCode, stdout: '', stderr: '' };
     if (args.includes('show')) {
       if (key === 'HEAD:new.ts') return { code: 128, stdout: '', stderr: 'fatal: path does not exist' };
       return { code: 0, stdout: map.blob === undefined ? '' : map.blob, stderr: '' };
@@ -287,6 +304,13 @@ async function runCase(change, deps) {
   ok(base && base.kind === 'text' && base.text === 'HEAD-CONTENT', '有未提交改动 → 返回 HEAD 内容');
   base = await I.readGitHeadBaseline(f1, { run: fakeRun({ top: REPO, diffCode: 0, blob: 'x' }) });
   ok(base === null, '无未提交改动 → null（退回普通打开）');
+  // spec 026 回归（真机 2026-12-10）：untracked 新文件也返回 diff --quiet 0（git diff HEAD
+  // 不比较未跟踪文件）→ 旧代码误判「与 HEAD 无差异」return null → P0 失败落 L0 只开原文件。
+  // 修复：diff 0 时追加 cat-file -e 探测，不在 HEAD → 按「左侧空」的新增处理。
+  base = await I.readGitHeadBaseline(f1, { run: fakeRun({ top: REPO, diffCode: 0, catCode: 128 }) });
+  ok(base && base.kind === 'absent', 'AC-10 untracked 新文件（diff 0 但 cat-file 非0）→ 左侧空文档（开新增 diff）');
+  base = await I.readGitHeadBaseline(f1, { run: fakeRun({ top: REPO, diffCode: 0, catCode: 1 }) });
+  ok(base === null, 'AC-10 cat-file 其它错误码 → 保守 null（不造可能错的 diff）');
   base = await I.readGitHeadBaseline(f1, { run: fakeRun({}) });
   ok(base === null, '非 git 仓库 → null');
   const noHead = fakeRun({ top: REPO, diffCode: 128 });
@@ -296,6 +320,90 @@ async function runCase(change, deps) {
   ok(base === null, 'HEAD 侧是二进制 → 不造 diff');
   base = await I.readGitHeadBaseline(fileUri(path.join(REPO, 'extension.js')), { run: fakeRun({ top: REPO, diffCode: 1, blob: 'x'.repeat(I.MAX_DIFF_SIDE_BYTES + 1) }) });
   ok(base === null, 'HEAD 侧超过 1 MiB → 不造 diff');
+
+  // ── [4b] 轮快照还原（spec 026 AC-11/12） ─────────────────────
+  // 真机（2026-12-10）：shell 改动 P1 no-text → 只能落 P0/L0；而 DSH 侧栏的轮次
+  // 修改数据源是轮开始 git 快照（summary.snapshot 的 tree id，仓库对象库里可读）。
+  console.log('[4b] 轮快照还原（spec 026 AC-11/12）');
+  ok(typeof I.materializeSnapshotSides === 'function' && typeof I.resolveTurnChangeBody === 'function',
+    'materializeSnapshotSides / resolveTurnChangeBody 已导出');
+
+  // 假 git runner：rev-parse / cat-file -s / cat-file blob，按 tree id 区分两侧。
+  const TREE_BEFORE = 'a'.repeat(40);
+  const TREE_AFTER = 'b'.repeat(40);
+  const snapRun = (map) => async (args) => {
+    if (args.includes('rev-parse')) {
+      return map.top === undefined ? { code: 128, stdout: '', stderr: '' } : { code: 0, stdout: map.top + '\n', stderr: '' };
+    }
+    if (args.includes('cat-file')) {
+      const spec = args[args.length - 1];
+      const side = spec.split(':')[0] === TREE_BEFORE ? 'before' : 'after';
+      const s = (map.sides || {})[side];
+      if (args.includes('-s')) {
+        if (s === undefined || s.missing) return { code: 128, stdout: '', stderr: 'fatal: not found' };
+        return { code: 0, stdout: String(s.size === undefined ? Buffer.byteLength(s.text || '') : s.size) + '\n', stderr: '' };
+      }
+      if (s === undefined || s.missing || s.failRead) return { code: 128, stdout: '', stderr: 'fatal' };
+      return { code: 0, stdout: s.text || '', stderr: '' };
+    }
+    return { code: 1, stdout: '', stderr: '' };
+  };
+  const snapBody = (over) => Object.assign({
+    turn: 5, matched: true, display: 'src/a.ts',
+    cwd: REPO, path: 'extension.js',
+    snapshot: { before: TREE_BEFORE, after: TREE_AFTER }
+  }, over || {});
+  const bothSides = { before: { text: 'OLD\n' }, after: { text: 'NEW\n' } };
+
+  // AC-11 happy：两侧 tree → 还原全文（轮级 diff 数据，与 DSH 侧栏同源）
+  let m = await I.materializeSnapshotSides(snapBody(), { run: snapRun({ top: REPO, sides: bothSides }) });
+  ok(m && m.matched === true && m.before.kind === 'text' && m.before.text === 'OLD\n'
+    && m.after.kind === 'text' && m.after.text === 'NEW\n', 'AC-11 两侧 tree → 还原两侧全文');
+  ok(m.turn === 5 && m.display === 'src/a.ts', 'AC-11 轮次与标题保留（P1 同路径渲染）');
+
+  // 新文件 /轮末删除：单侧 absent（与 DSH absent 语义一致）
+  m = await I.materializeSnapshotSides(snapBody(), { run: snapRun({ top: REPO, sides: { before: { missing: true }, after: { text: 'NEW\n' } } }) });
+  ok(m && m.before.kind === 'absent' && m.after.kind === 'text', 'AC-11 新文件 → before=absent（左侧空文档）');
+  m = await I.materializeSnapshotSides(snapBody(), { run: snapRun({ top: REPO, sides: { before: { text: 'OLD\n' }, after: { missing: true } } }) });
+  ok(m && m.before.kind === 'text' && m.after.kind === 'absent', 'AC-11 轮末删除 → after=absent（右侧空文档）');
+
+  // 数据不一致（两侧都不在 tree）→ null，按 no-text 降级（不造空 diff）
+  m = await I.materializeSnapshotSides(snapBody(), { run: snapRun({ top: REPO, sides: { before: { missing: true }, after: { missing: true } } }) });
+  ok(m === null, 'AC-11 两侧都 absent（数据不一致）→ null 按 no-text 降级');
+
+  // rev-parse 失败（非 git 仓库）→ null
+  m = await I.materializeSnapshotSides(snapBody(), { run: snapRun({}) });
+  ok(m === null, 'AC-11 rev-parse 失败 → null（按 no-text 降级）');
+
+  // 路径出库（../越出仓库根）→ null
+  m = await I.materializeSnapshotSides(snapBody({ path: '../outside/x.ts' }), { run: snapRun({ top: REPO, sides: bothSides }) });
+  ok(m === null, 'AC-11 路径折算出仓库根 → null（按 no-text 降级）');
+
+  // NUL → binary；>1MiB → oversized；size 后读取失败 → null
+  m = await I.materializeSnapshotSides(snapBody(), { run: snapRun({ top: REPO, sides: { before: { text: 'a\u0000b' }, after: { text: 'x' } } }) });
+  ok(m && m.before.kind === 'binary', 'AC-11 blob 含 NUL → binary（交回既有 binary 语义落 L0）');
+  m = await I.materializeSnapshotSides(snapBody(), { run: snapRun({ top: REPO, sides: { before: { size: I.MAX_DIFF_SIDE_BYTES + 1, text: 'x' }, after: { text: 'y' } } }) });
+  ok(m && m.before.kind === 'oversized', 'AC-11 单侧超 1 MiB → oversized');
+  m = await I.materializeSnapshotSides(snapBody(), { run: snapRun({ top: REPO, sides: { before: { text: 'x', failRead: true }, after: { text: 'y' } } }) });
+  ok(m === null, 'AC-11 size 通过但 blob 读取失败 → null（不确定不造 diff）');
+
+  // resolveTurnChangeBody 胶水：快照形态 → P1 同路径；失败 → no-text；旗标 → 直落 L0
+  let rr = await I.resolveTurnChangeBody(snapBody(), { run: snapRun({ top: REPO, sides: bothSides }) });
+  ok(rr.ok === true && rr.before === 'OLD\n' && rr.after === 'NEW\n' && rr.turn === 5,
+    'AC-11 快照形态 → parse 成功（走既有 P1 打开轮次 diff）');
+  rr = await I.resolveTurnChangeBody(snapBody({ path: '../outside/x.ts' }), { run: snapRun({ top: REPO, sides: bothSides }) });
+  ok(rr.ok === false && rr.reason === 'no-text', 'AC-11 快照读取失败 → no-text（走既有 P0 → L0 降级）');
+  rr = await I.resolveTurnChangeBody({ turn: 3, matched: true, display: 'a.png', binary: true });
+  ok(rr.ok === false && rr.reason === 'binary', 'AC-12 binary 旗标 → reason binary（直落 L0，不空转 P0）');
+  rr = await I.resolveTurnChangeBody({ turn: 3, matched: true, display: 'a.ts', oversized: true });
+  ok(rr.ok === false && rr.reason === 'oversized', 'AC-12 oversized 旗标 → reason oversized');
+
+  // AC-12 二进制加固：AC-10 的 untracked 分支造 diff 前先看工作区文件前 8 KiB
+  const nulFile = path.join(os.tmpdir(), 'dsh-untracked-nul-' + process.pid + '.png');
+  fs.writeFileSync(nulFile, Buffer.from([0x89, 0x50, 0x4e, 0x00, 0x01, 0x02]));
+  base = await I.readGitHeadBaseline(fileUri(nulFile), { run: fakeRun({ top: REPO, diffCode: 0, catCode: 128 }) });
+  ok(base === null, 'AC-12 untracked 二进制（前 8 KiB 含 NUL）→ null（不开乱码 diff，落 L0 普通打开）');
+  fs.rmSync(nulFile, { force: true });
 
   // ── [5] 消息链路（diffAndOpen） ──────────────────────────────
   console.log('[5] handleWebviewMessage 链路');
