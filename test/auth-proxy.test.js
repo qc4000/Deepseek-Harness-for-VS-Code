@@ -10,6 +10,7 @@
  *  5) SSE 流式转发不被缓冲（分块到达）
  *  6) WebSocket 升级透传（注入 Cookie，双向数据）
  *  7) localhost 来源（标签页隔离）按 authority 独立换发 Cookie
+ *  8) 外部实例在同端口重启后，刷新面板要求重新认证，粘贴新链接可恢复
  */
 const http = require('http');
 const crypto = require('crypto');
@@ -20,9 +21,10 @@ const Module = require('module');
 
 // ---------------- vscode stub ----------------
 const FAKE_DSH_URL = 'http://127.0.0.1:31117';
+let configuredUrl = FAKE_DSH_URL;
 const vscodeStub = {
   workspace: {
-    getConfiguration: () => ({ get: (k, d) => (k === 'dshPanel.url' ? FAKE_DSH_URL : d) }),
+    getConfiguration: () => ({ get: (k, d) => (k === 'dshPanel.url' ? configuredUrl : d) }),
     workspaceFolders: []
   },
   env: { remoteName: undefined },
@@ -37,7 +39,7 @@ Module._load = function (request, parent, isMain) {
 };
 
 const ext = require(path.join(__dirname, '..', 'extension.js'));
-const { ensureAuthProxy, learnDshToken, extractTokenParam } = ext.__internals;
+const { ensureAuthProxy, learnDshToken, extractTokenParam, resolvePanelTarget } = ext.__internals;
 
 // ---------------- 模拟新版 dsh web 认证 ----------------
 function b64url(buf) { return Buffer.from(buf).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); }
@@ -145,6 +147,7 @@ function request(port, method, reqPath, { body = null, headers = {} } = {}) {
       res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString('utf8'), times }));
     });
     req.on('error', reject);
+    req.setTimeout(3000, () => req.destroy(new Error('test request timed out')));
     if (body) req.write(body);
     req.end();
   });
@@ -175,8 +178,12 @@ async function main() {
   ok(/authentication required/.test(direct.body), '401 文案匹配');
 
   console.log('[3] 代理 + 令牌 → 无感认证');
+  configuredUrl = FAKE_DSH_URL + '/?token=' + dsh.token;
   const proxy = await ensureAuthProxy();
   ok(proxy !== null, '本地受管代理已创建（生产入口 ensureAuthProxy）');
+  ok(proxy.target() === FAKE_DSH_URL, '设置中误贴的认证链接不改变服务基址');
+  await proxy.waitAuthed(3000);
+  ok(proxy.hasCookieForBase(), '回环认证链接中的令牌可认证已运行实例，无需重启');
   ok(!learnDshToken('http://127.0.0.1:3080/'), '无令牌链接学习失败');
   ok(learnDshToken('dsh web: ' + FAKE_DSH_URL + '/?token=' + dsh.token), '从 stdout 行学习令牌');
   await proxy.waitAuthed(3000);
@@ -247,6 +254,36 @@ async function main() {
     req.end();
   });
   ok(viaLocalhost.status === 200 && /FAKE-DSH-INDEX/.test(viaLocalhost.body), 'Host=localhost 来源自动换发并通过');
+
+  console.log('[8] 外部 dsh 同端口重启：刷新面板要求认证，粘贴新链接后恢复');
+  dsh2.token = b64url(crypto.randomBytes(32));
+  dsh2.minted.clear();
+  ok(proxy.hasCookieForBase(), '面板刷新前仍缓存旧实例的 Cookie');
+  assert.deepStrictEqual(await resolvePanelTarget(false), { unauthorized: true }, '持续收到 401，刷新时应进入认证引导');
+  ok(!proxy.hasCookieForBase(), '已淘汰上游拒绝的 Cookie');
+  const rejected = await request(pport, 'GET', '/');
+  ok(rejected.status === 401 && rejected.body.includes('HTTP 401'), '旧令牌失败后明确返回 401，而不是悬挂');
+  ok(learnDshToken(FAKE_DSH_URL + '/?token=' + dsh2.token), '粘贴当前实例的认证链接');
+  const recovered = await resolvePanelTarget(false);
+  ok(recovered.displayUrl && new URL(recovered.displayUrl).origin === proxy.baseUrl(), '面板恢复受管代理导航');
+  ok((await request(pport, 'GET', '/')).status === 200, '粘贴后代理可访问同端口新实例');
+
+  console.log('[9] 启动令牌轮换与不同目标隔离（#30）');
+  dsh2.token = b64url(crypto.randomBytes(32));
+  dsh2.minted.clear();
+  configuredUrl = FAKE_DSH_URL + '/?token=' + dsh2.token;
+  ok(await ensureAuthProxy() === proxy, '仅更换认证链接令牌不重建代理');
+  ok((await request(pport, 'GET', '/')).status === 200, '刷新可用新令牌认证同一服务');
+  configuredUrl = FAKE_DSH_URL;
+  ok(await ensureAuthProxy() === proxy, '删去设置中的令牌不会丢弃已认证代理');
+
+  const other = new FakeDsh();
+  await other.listen(0);
+  configuredUrl = 'http://127.0.0.1:' + other.server.address().port;
+  const otherProxy = await ensureAuthProxy();
+  ok(otherProxy !== proxy && otherProxy.token() === null, '变更服务端口后不会将旧目标的令牌传给新服务');
+  await otherProxy.close();
+  await other.close();
 
   // 关闭阶段不信任优雅退出（keep-alive 空闲连接可能拖住 server.close 回调）：
   // 超时兜底 + 强制退出，保证测试进程确定性结束。
