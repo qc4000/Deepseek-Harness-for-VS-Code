@@ -2,6 +2,17 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。完整提交历史见 [GitHub](https://github.com/Vithrive/Deepseek-Harness-for-VS-Code/commits/main)。
 
+## 1.2.1
+
+**修复（dsh 0.3.0-rc 兼容）**
+
+- **修复：dsh 0.3.0 下面板白屏级 `forbidden`**：新版 dsh 的浏览器信任围栏会拒绝
+  `Sec-Fetch-Site: cross-site` 的请求，而 webview 里的 dsh 页面恰好以跨站 iframe 加载，
+  代理原样透传该头导致 dsh 返回 403 `forbidden`——现认证代理在 HTTP 与 WebSocket
+  两条转发路径上剥离该站点元数据头（`Host`/`Cookie` 注入与授权校验不变，dsh 安全机制
+  **保持开启**）。dsh 浏览器中手动打开不受影响，与修复前行为一致。
+- **升级动作**：无；已安装 1.2.0 的用户升级后重载面板窗口即可。
+
 ## 1.2.0
 
 **忠实窗口（面板）**

@@ -1061,12 +1061,12 @@ function createAuthProxy(targetUrl, options) {
       });
     }
 
-    /** 清理 hop-by-hop 头，注入 Host/Cookie 后转发。 */
+    /** 清理 hop-by-hop 头与浏览器站点元数据头，注入 Host/Cookie 后转发。 */
     function buildForwardHeaders(req, authority, cookieValue) {
       const headers = { ...req.headers };
       delete headers.host;
       delete headers.cookie;
-      for (const h of ['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailers', 'transfer-encoding', 'upgrade']) {
+      for (const h of ['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailers', 'transfer-encoding', 'upgrade', 'sec-fetch-site']) {
         delete headers[h];
       }
       headers.host = authority;
@@ -1142,6 +1142,7 @@ function createAuthProxy(targetUrl, options) {
       const authority = normAuthority(req.headers.host) || `127.0.0.1:${port}`;
       const cookie = cookies.get(authority) || null;
       const headers = { ...req.headers };
+      delete headers['sec-fetch-site'];
       headers.host = authority;
       if (cookie) headers.cookie = cookie;
       const upstream = http.request({
