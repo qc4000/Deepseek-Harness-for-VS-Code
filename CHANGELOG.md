@@ -2,6 +2,38 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。完整提交历史见 [GitHub](https://github.com/Vithrive/Deepseek-Harness-for-VS-Code/commits/main)。
 
+## 1.2.0
+
+**忠实窗口（面板）**
+
+- **对话里的「文件名:行号」链接直接跳转到该行**（spec 025）：点击 `src/a.ts:12`、`src/a.ts#L12`
+  甚至裸文件名 `package.json:348` 形式的链接，在 VS Code 打开文件并**选中该行**；带行号的链接
+  一律不打开 diff（即使配置为 `diffAndOpen`），失败时按无行号降级并给出状态栏出路。
+  **顺带修复**：裸文件名 `文件名:行号` 链接此前被误判成 URL scheme，点击会让**面板白屏**
+  （只能点刷新恢复）——现被正确接管。
+- **轮尾「已编辑 N 个文件」卡片点击 → VS Code 打开本轮 diff**（spec 026）：点文件行打开
+  **该文件的本轮并排 diff**，点卡片头部打开**第一个文件**的（对齐 DSH `openReview(0)` 语义）；
+  任何模式下都接管（`workspaceFileLinkAction = off` 除外），**按住 `Ctrl`/`Cmd` 点击保持 DSH
+  右侧栏原生 review**（逃生口），折叠按钮与 hover 预览不受影响。轮级数据插件
+  `dsh-vscode-changes` 改为随文件链接接管常装（旧版仅 `diffAndOpen` 模式安装）；
+  拿不到会话/轮坐标时不猜轮次，降级 git 对比。
+- **轮级 diff 覆盖 shell 直接改动**（spec 026）：脚本 / `sed` / `mv` 改的文件此前取不到轮级
+  两侧全文、只能退回「与 HEAD 的差异」；现在扩展会用 DSH **轮开始/结束的 git 快照**
+  （`summary.snapshot` 的 tree id）从仓库对象库还原两侧全文，与 DSH 侧栏的轮次修改
+  **同源同质**（标题仍是「第 N 轮」）；仅快照缺失（无 git 的仓库 / dsh 重启过）才继续降级。
+- **修复：未跟踪新文件的 diff 降级**（spec 026）：`git diff HEAD` 不比较未跟踪文件，
+  **新增未提交**的文件此前被误判「与 HEAD 无差异」而只打开原文件——现识别为新增，
+  给出「空 vs 当前」的完整新增 diff；二进制新文件仍直接普通打开（不会开出乱码 diff）；
+  轮级与 HEAD 对比**都**失败时状态栏明确说明原因（不再静默打开原文件）。
+- **升级动作**：内置插件 `dsh-vscode-file-links` 0.2.9 → 0.4.0、`dsh-vscode-changes`
+  0.2.7 → 0.2.8；安装后按提示**重启 dsh web** 生效。
+
+**测试**
+
+- 全量 **27 套 / 1689 项断言**：`file-link-client-sim` 65→94、`file-link-bridge` 38→58、
+  `workspace-file-link` 98→136、`file-link-diff` 141→161、`dsh-changes-plugin` 63→67；
+  新增 spec 025/026 三件套，测试地图同步。
+
 ## 1.1.3
 
 **界面（中英双语，spec 023）**
