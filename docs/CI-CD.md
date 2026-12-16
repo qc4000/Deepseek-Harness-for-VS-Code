@@ -14,7 +14,7 @@
 合并前的必需检查（建议在仓库 Settings → Branches 中启用）：
 
 - `测试 ubuntu-latest / Node 18`、`Node 20`、`Node 22`
-- `测试 windows-latest / Node 20`、`测试 macos-15 / Node 20`
+- `测试 windows-latest / Node 20`、`测试 macos-15-intel / Node 20`
 - `打包 .vsix`
 
 ## 2. CI 为什么这样设计
@@ -23,8 +23,9 @@
 - **三平台 + 三 Node 版本**：扩展大量使用平台分支（`shell: true` 仅 Windows、路径规范化、大小写），
   只在 Linux 上绿等于没测。Node 18 是实际下限（`fs.promises.cp`、对 ESM 文件的 `node --check` 均可用），
   CI 另覆盖 20/22 以提前发现运行时变化。
-- **macOS 固定用 `macos-15` 而非 `macos-latest`**：`-latest` 在 macOS 26 迁移期（1~2 个月）池容量不足，
-  job 排队 15 分钟分配不到 runner 直接 cancelled（零日志，非断言失败）。固定成熟镜像可避开迁移窗口；
+- **macOS 固定用 `macos-15-intel`（x64）而非 `macos-latest`**：`-latest` 在 macOS 26 迁移期（1~2 个月）池容量不足，
+  job 排队 15 分钟分配不到 runner 直接 cancelled（零日志，非断言失败）。`macos-15`/`macos-15-xlarge`
+  是 arm64 池，同样存在较长排队期与分配失败风险（GitHub 官方镜像注释确认），故用 x64 Intel 池；
   换用新镜像需等 macOS 27 迁移期后再评估。
 - **测试串行**：`scripts/run-tests.js` 逐套件 `spawn`，因为 `auth-proxy`/`remote-mode` 会绑定固定端口。
   并行化需要改造套件的端口分配，收益不大。
@@ -108,7 +109,7 @@ Windows 本地验证包内容可用 `tar -tf`（Windows 10+ 自带 bsdtar）或�
 | 失败点 | 处置 |
 | --- | --- |
 | 单套件断言失败 | 看 CI 日志里该套件的完整输出（运行器失败时会打印全量），本地 `npm run test:one -- <主题>` 复现 |
-| macOS job 直接 cancelled（无任何 step 日志） | `macos-latest` 迁移期池容量不足分配不到 runner；已固定 `macos-15` 规避。若 macOS 15 也罕见超时，重跑该 run 或检查 macOS 池公告；不要改回 `macos-latest` |
+| macOS job 直接 cancelled（无任何 step 日志） | `macos-latest` 迁移期池容量不足分配不到 runner；已固定 `macos-15-intel`（x64）规避。若该池也罕见超时，重跑该 run 或检查 macOS 池公告；不要改回 `macos-latest` |
 | 仅某平台失败 | 多为路径/`shell`/大小写差异；在该平台语义下修正实现或断言，不要 `skip` |
 | 打包校验失败 | `.vscodeignore` 漏配（混入非运行时文件）或漏掉运行时文件（`dsh-plugins/`、`media/`） |
 | Release 版本校验失败 | tag 与 `package.json.version` 不一致；删除错误 tag（`git tag -d` + `git push origin :vX`）后重打 |

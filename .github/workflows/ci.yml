@@ -1,8 +1,9 @@
 name: CI
 
 # 每次 push / PR 都跑：语法检查 + 14 套离线单测（零依赖，无需 npm install）。
-# 注：macOS 固定用 macos-15，不要改回 macos-latest —— macOS 26 的 -latest 迁移期
-# 池容量不足，job 排队 15 分钟分配不到 runner 会直接 cancelled（零日志）。
+# 注：macOS 固定用 macos-15-intel（x64），不要改回 macos-latest —— macOS 26 的
+# -latest 迁移期池容量不足，job 排队 15 分钟分配不到 runner 会直接 cancelled（零日志）。
+# macos-15/-macos-15-xlarge 是 arm64 池，同样存在较长排队期与分配失败风险。
 on:
   push:
     branches: [main]
@@ -32,7 +33,7 @@ jobs:
             node: 22
           - os: windows-latest
             node: 20
-          - os: macos-15
+          - os: macos-15-intel
             node: 20
     steps:
       - uses: actions/checkout@v4
