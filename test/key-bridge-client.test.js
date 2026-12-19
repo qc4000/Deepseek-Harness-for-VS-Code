@@ -34,21 +34,35 @@ function makeShortcuts(initial, fixed) {
   let rows = initial.slice();
   const fixedRows = (fixed || [{ code: 'Enter', modifiers: [] }]).map((binding) => ({ id: 'fixed.send', bindings: [binding] }));
   let listeners = [];
+  let fixedListeners = [];
+  const counters = { subscribe: 0, unsubscribe: 0, fixedSubscribe: 0, fixedUnsubscribe: 0 };
   return {
+    counters,
     catalog: {
       getSnapshot: () => rows.map((binding, i) => ({ id: 'cmd.' + i, binding })),
       subscribe: (fn) => {
+        counters.subscribe += 1;
         listeners.push(fn);
-        return () => { listeners = listeners.filter((l) => l !== fn); };
+        return () => { counters.unsubscribe += 1; listeners = listeners.filter((l) => l !== fn); };
       }
     },
     fixedCatalog: {
       getSnapshot: () => fixedRows,
-      subscribe: () => () => {}
+      subscribe: (fn) => {
+        counters.fixedSubscribe += 1;
+        fixedListeners.push(fn);
+        return () => { counters.fixedUnsubscribe += 1; fixedListeners = fixedListeners.filter((l) => l !== fn); };
+      }
     },
     set(next) {
       rows = next;
       for (const fn of listeners.slice()) fn();
+    },
+    /** 触发 fixedCatalog 通知（入参与 makeShortcuts 的 fixed 相同）。 */
+    setFixed(bindings) {
+      fixedRows.splice(0, fixedRows.length,
+        ...(bindings || []).map((binding) => ({ id: 'fixed.send', bindings: [binding] })));
+      for (const fn of fixedListeners.slice()) fn();
     }
   };
 }
@@ -159,6 +173,10 @@ function makeEnv(options = {}) {
         table: table || { 'KeyP|1|0|0|1': true, 'KeyF|0|1|0|1': true },
         releaseKey: releaseKey === undefined ? 'F6|0|0|0|0' : releaseKey
       });
+    },
+    /** 模拟宿主下发启用/停用控制回执（spec 028）：enabled:false 让已握手页面停用。 */
+    ackControl(payload) {
+      deliverToWindow('message', Object.assign({ source: 'dsh-vscode-host', type: 'keys-ack' }, payload));
     },
     keys: () => posted.filter((m) => m.type === 'key'),
     statuses: () => posted.filter((m) => m.type === 'keys-status'),
@@ -347,6 +365,71 @@ function makeEnv(options = {}) {
     env3.ack();
     env3.deliverToWindow('message', { source: 'dsh-vscode-host', type: 'focus-input' });
     ok(env3.focusResults().length === 1 && env3.focusResults()[0].ok === false, '无会话也无 composer 回报 ok:false');
+  }
+
+  console.log('[14] 目录连续变更：不重入订阅、只重建索引与状态（spec 028 AC-1）');
+  {
+    const shortcuts = makeShortcuts([]);
+    const env = makeEnv({ shortcuts });
+    env.apply();
+    env.ack();
+    const base = Object.assign({}, shortcuts.counters);
+    ok(base.subscribe === 1 && base.fixedSubscribe === 1, '握手后 catalog / fixedCatalog 各订阅一次');
+    for (let i = 0; i < 20; i++) shortcuts.set([{ code: 'KeyP', modifiers: ['control', 'shift'] }]);
+    ok(shortcuts.counters.subscribe === base.subscribe, 'catalog 订阅次数不随通知增长');
+    ok(shortcuts.counters.fixedSubscribe === base.fixedSubscribe, 'fixedCatalog 订阅次数不随通知增长');
+    ok(shortcuts.counters.unsubscribe === 0 && shortcuts.counters.fixedUnsubscribe === 0, '通知回调内不退订');
+    ok(env.keydown({ code: 'KeyP', ctrl: true, shift: true }).defaultPrevented === false, '让位判定跟随最新目录');
+    for (let i = 0; i < 20; i++) shortcuts.setFixed([{ code: 'KeyF', modifiers: ['meta', 'shift'] }]);
+    ok(shortcuts.counters.fixedSubscribe === base.fixedSubscribe && shortcuts.counters.fixedUnsubscribe === 0, 'fixedCatalog 通知同样不重订');
+    ok(env.keydown({ code: 'KeyF', meta: true, shift: true }).defaultPrevented === false, 'fixedCatalog 让位也跟随');
+  }
+
+  console.log('[15] 宿主下发 enabled:false：已握手页面立即停用并释放订阅（spec 028 AC-2）');
+  {
+    const shortcuts = makeShortcuts([]);
+    const env = makeEnv({ shortcuts });
+    env.apply();
+    env.ack();
+    ok(env.keydown({ code: 'KeyP', ctrl: true, shift: true }).defaultPrevented === true, '停用前正常转发');
+    const statusesBefore = env.statuses().length;
+    env.ackControl({ enabled: false, table: {}, releaseKey: null });
+    ok(env.keydown({ code: 'KeyP', ctrl: true, shift: true }).defaultPrevented === false, '停用后不再拦截');
+    ok(env.keys().length === 1, '停用后不再产生新的转发消息');
+    ok(shortcuts.counters.unsubscribe === 1 && shortcuts.counters.fixedUnsubscribe === 1, '停用释放两类目录订阅');
+    const subsAfterDisable = shortcuts.counters.subscribe;
+    shortcuts.set([{ code: 'KeyP', modifiers: ['control', 'shift'] }]);
+    ok(shortcuts.counters.subscribe === subsAfterDisable, '停用后目录变更不再订阅');
+    ok(env.statuses().length === statusesBefore, '停用后目录变更不再上报状态');
+    ok(env.debugApi().status().acked === false, '状态显示未握手');
+  }
+
+  console.log('[16] 停用后重新启用：重新订阅一次并恢复转发（spec 028 AC-3 / AC-4）');
+  {
+    const shortcuts = makeShortcuts([]);
+    const env = makeEnv({ shortcuts });
+    env.apply();
+    env.ack();
+    env.ackControl({ enabled: false });
+    const afterDisable = shortcuts.counters.subscribe;
+    env.ack({ 'KeyZ|1|0|0|0': true }, null);
+    ok(shortcuts.counters.subscribe === afterDisable + 1, '重新启用只再订阅一次');
+    ok(shortcuts.counters.subscribe === 2, '订阅总次数 = 2（握手 + 重新启用）');
+    ok(env.keydown({ code: 'KeyZ', ctrl: true }).defaultPrevented === true, '转发恢复');
+    ok(env.keys().length === 1, '重新启用后产生一条转发消息');
+  }
+
+  console.log('[17] 卸载释放目录订阅（spec 028 AC-6）');
+  {
+    const shortcuts = makeShortcuts([]);
+    const env = makeEnv({ shortcuts });
+    const handle = env.apply();
+    env.ack();
+    ok(shortcuts.counters.subscribe === 1, '握手订阅一次');
+    handle.dispose();
+    ok(shortcuts.counters.unsubscribe === 1 && shortcuts.counters.fixedUnsubscribe === 1, 'dispose 释放两类订阅');
+    shortcuts.set([{ code: 'KeyP', modifiers: ['control', 'shift'] }]);
+    ok(shortcuts.counters.subscribe === 1, 'dispose 后目录变更不再订阅');
   }
 
   console.log('\n全部通过：' + passed + ' 项断言 ✓');

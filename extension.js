@@ -2859,7 +2859,7 @@ ${sidebarToolbarHtml}
       if (!fromOurFrame(event)) return;
       if (!keysEnabled) return;
       if (data.type === 'hello') {
-        postToFrame({ source: HOST_ID, type: 'keys-ack', table: keysTable, releaseKey: keysRelease });
+        postToFrame({ source: HOST_ID, type: 'keys-ack', enabled: true, table: keysTable, releaseKey: keysRelease });
         return;
       }
       if (data.type === 'key') {
@@ -2966,9 +2966,15 @@ ${sidebarToolbarHtml}
       keysEnabled = data.enabled === true;
       keysTable = data.table && typeof data.table === 'object' ? data.table : {};
       keysRelease = typeof data.releaseKey === 'string' && data.releaseKey !== '' ? data.releaseKey : null;
-      if (keysEnabled) {
-        postToFrame({ source: HOST_ID, type: 'keys-ack', table: keysTable, releaseKey: keysRelease });
-      }
+      // 关闭也必须回执（spec 028）：已加载的页面据此立即停用并释放目录订阅，
+      // 否则旧表/订阅一直留到窗口重载（「关了仍卡、重启才不卡」）。
+      postToFrame({
+        source: HOST_ID,
+        type: 'keys-ack',
+        enabled: keysEnabled,
+        table: keysEnabled ? keysTable : {},
+        releaseKey: keysEnabled ? keysRelease : null
+      });
     } else if (data.type === 'dsh-sidebar-config') {
       // 配置变更（宿主已清除手动覆盖）：按新策略与当前宽度重新判定，不重载 iframe。
       sidebarPolicy = data.policy === 'hide' ? 'hide' : (data.policy === 'show' ? 'show' : 'auto');

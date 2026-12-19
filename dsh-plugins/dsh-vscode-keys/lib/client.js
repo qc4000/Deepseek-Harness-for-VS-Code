@@ -40,6 +40,8 @@ window.__ModuleLoader__.load({ id: 'dsh-vscode-keys', factory: (require) => {
   // DSH 快捷键目录索引：签名 → 命令 id。
   var dshIndex = null
   var dshIndexSubs = []
+  // 订阅是否已安装（幂等标志，spec 028）：通知里不再退订/重订。
+  var dshIndexSubsInstalled = false
   var degraded = false
   // 诊断用：最近一次读到的目录规模（0 = 快照为空或不可读）。
   var catalogRows = 0
@@ -128,14 +130,44 @@ window.__ModuleLoader__.load({ id: 'dsh-vscode-keys', factory: (require) => {
       try { dshIndexSubs[i]() } catch (e) { /* 已失效的订阅：忽略 */ }
     }
     dshIndexSubs = []
+    dshIndexSubsInstalled = false
   }
 
   /**
-   * 重建 DSH 键位索引（catalog 可编辑绑定 + fixedCatalog 固定动作）。
+   * 目录变更通知（spec 028）：只在当前 tick 内重建索引并回报状态。
+   * 这里**绝不**退订/重订——DSH 的目录发布是同步通知，在通知回调里改订阅集合
+   * 会让通知循环重入（切插件时 DSH 连续发布目录 → 重入风暴 → 窗口无响应）。
+   */
+  function onCatalogChange() {
+    buildDshIndex()
+    publishStatus()
+  }
+
+  /**
+   * 安装 DSH 键位目录订阅（幂等）。订阅只在握手/重新启用时安装一次，
+   * 生命周期与通知解耦（spec 028）。
+   */
+  function installIndexSubs() {
+    if (dshIndexSubsInstalled) return
+    var svc = serviceOf('shortcuts')
+    if (!svc) return
+    try {
+      if (svc.catalog && typeof svc.catalog.subscribe === 'function') {
+        dshIndexSubs.push(svc.catalog.subscribe(onCatalogChange))
+      }
+      if (svc.fixedCatalog && typeof svc.fixedCatalog.subscribe === 'function') {
+        dshIndexSubs.push(svc.fixedCatalog.subscribe(onCatalogChange))
+      }
+      dshIndexSubsInstalled = true
+    } catch (e3) { /* 订阅不可用：只在握手/配置变更时刷新 */ }
+  }
+
+  /**
+   * 只读快照重建 DSH 键位索引（catalog 可编辑绑定 + fixedCatalog 固定动作）。
    * 服务缺失 / 快照形态不符时置 degraded（宿主据此给一次性可见提示），
    * 但仍然按宿主的表转发——绝不因为读不到目录就让快捷键彻底失效。
    */
-  function refreshDshIndex() {
+  function buildDshIndex() {
     var svc = serviceOf('shortcuts')
     if (!svc) {
       dshIndex = null
@@ -176,17 +208,12 @@ window.__ModuleLoader__.load({ id: 'dsh-vscode-keys', factory: (require) => {
     }
     dshIndex = index
     degraded = false
-    // 用户改绑 DSH 键位 / 插件装载新命令后，让位判定与诊断清单立即跟随（无需重启）。
-    clearIndexSubs()
-    var onCatalogChange = function () { refreshDshIndex(); publishStatus() }
-    try {
-      if (svc.catalog && typeof svc.catalog.subscribe === 'function') {
-        dshIndexSubs.push(svc.catalog.subscribe(onCatalogChange))
-      }
-      if (svc.fixedCatalog && typeof svc.fixedCatalog.subscribe === 'function') {
-        dshIndexSubs.push(svc.fixedCatalog.subscribe(onCatalogChange))
-      }
-    } catch (e3) { /* 订阅不可用：只在握手/配置变更时刷新 */ }
+  }
+
+  /** 握手/重新启用/手动刷新：安装订阅（幂等）并重建一次索引。 */
+  function refreshDshIndex() {
+    installIndexSubs()
+    buildDshIndex()
   }
 
   /** 本次按下的组合是否被 DSH 占用；返回 DSH 命令 id 或空串。 */
@@ -259,6 +286,12 @@ window.__ModuleLoader__.load({ id: 'dsh-vscode-keys', factory: (require) => {
       return
     }
     if (data.type !== 'keys-ack') return
+    if (data.enabled === false) {
+      // 宿主显式停用（spec 028）：已握手页面必须退场，否则旧表与目录订阅会一直留着
+      //（「关闭设置后切插件仍卡、重启才不卡」的根因）。
+      standDown()
+      return
+    }
     var next = data.table && typeof data.table === 'object' ? data.table : {}
     acked = true
     stopHello()
@@ -266,6 +299,20 @@ window.__ModuleLoader__.load({ id: 'dsh-vscode-keys', factory: (require) => {
     releaseKey = typeof data.releaseKey === 'string' && data.releaseKey !== '' ? data.releaseKey : null
     refreshDshIndex()
     publishStatus()
+  }
+
+  /** 宿主停用快捷键转发：撤销握手态、释放订阅与索引。 */
+  function standDown() {
+    acked = false
+    table = null
+    releaseKey = null
+    stopHello()
+    clearIndexSubs()
+    dshIndex = null
+    dshCatalog = null
+    degraded = false
+    catalogRows = 0
+    fixedRows = 0
   }
 
   /** 是否打开了 DSH 的弹窗（含快捷键设置的「按键录制」）。弹窗内不接管键盘。 */

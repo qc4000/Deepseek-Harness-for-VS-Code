@@ -2,6 +2,22 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。完整提交历史见 [GitHub](https://github.com/Vithrive/Deepseek-Harness-for-VS-Code/commits/main)。
 
+## 1.2.2
+
+**修复（spec 028）**
+
+- **修复：在 DSH 插件页切换插件激活状态 / 保存设置后，VS Code 窗口无响应（需重启窗口）**：
+  `dsh-vscode-keys` 客户端此前在 DSH 快捷键目录的**同步通知回调里退订并重新订阅**
+  （`refreshDshIndex()` 内先 `clearIndexSubs()` 再 `subscribe()`，同时做全表扫描与状态上报）。
+  切换插件激活状态 / 保存设置会让 DSH 重新注册一批命令并连续发布目录，通知期间改订阅集合
+  造成重入风暴，窗口渲染线程被占住并弹出「窗口未响应」。现订阅只在握手 / 重新启用时安装
+  一次（幂等），目录通知里只重建索引并回报状态，不再退订/重订。
+- **修复：关闭 `dshPanel.forwardVSCodeKeys` 后设置不即时生效**：宿主此前只在开启时才回
+  `keys-ack`，已加载的页面会一直保留旧转发表与目录订阅（表现为「关闭后切插件仍卡，
+  重启 VS Code 才不卡」）。现关闭时也下发 `keys-ack{enabled:false}`，页面立即停用并
+  释放订阅；重新开启时恢复握手与转发（无需重启窗口）。旧宿主 / 旧客户端的回执缺少
+  `enabled` 字段时按开启处理，保持兼容。
+
 ## 1.2.1
 
 **修复（dsh 0.3.0-rc 兼容）**

@@ -307,12 +307,16 @@ function makeRealm() {
     const ack = wv.frameMessages.filter((m) => m.payload.type === 'keys-ack');
     ok(ack[ack.length - 1].payload.table['KeyY|1|0|0|1'] === true, '新表已下发给页面');
     ok(ack[ack.length - 1].payload.releaseKey === 'F9|0|0|0|0', '交还键跟着换');
+    ok(ack[ack.length - 1].payload.enabled === true, '启用回执带 enabled:true（spec 028）');
     ok(wv.toHost.length === before, '不产生额外宿主消息');
 
     wv.fromHost({ type: 'dsh-keys-config', enabled: false, table: {}, releaseKey: null });
+    const disableAck = wv.frameMessages.filter((m) => m.payload.type === 'keys-ack').pop();
+    ok(disableAck.payload.enabled === false && disableAck.payload.table && Object.keys(disableAck.payload.table).length === 0,
+      '关闭时下发显式停用回执（enabled:false、空表）');
     const count = wv.frameMessages.length;
     wv.fromPlugin({ source: KEYS_ID, type: 'hello' });
-    ok(wv.frameMessages.length === count, '关闭后不再回 keys-ack');
+    ok(wv.frameMessages.length === count, '停用后 hello 不再回 keys-ack（不重新激活）');
   }
 
   console.log('[11] 宿主：只按自己的表执行命令');
